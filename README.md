@@ -4,17 +4,34 @@ Meta Ad Library research CLI. Search ads, tear down a brand page end-to-end, dow
 
 Built with Node.js + TypeScript and Playwright (Chromium). It reads Meta's own page data (SSR JSON + the same GraphQL pagination the Ad Library UI calls), not fragile CSS scraping.
 
+Repository: https://github.com/auliahanifan/adsly
+
+## Requirements
+
+- Node.js 20+ (tested on 24)
+- pnpm
+- Chromium via Playwright (installed by the command below)
+
 ## Install
 
 ```bash
-cd ~/Dev/adsly
+git clone https://github.com/auliahanifan/adsly.git
+cd adsly
 pnpm install
-pnpm exec playwright install chromium   # one-time browser download
+pnpm exec playwright install chromium   # one-time browser download (~170 MB)
 pnpm build
-pnpm run link                           # symlinks adsly into ~/.local/bin
+pnpm run link                           # makes the `adsly` command available globally
 ```
 
-> `pnpm link --global` is not supported by this machine's Volta setup, so `pnpm run link` creates the symlink directly in `~/.local/bin` (already on PATH). Make sure `~/.local/bin` is in your `PATH`.
+`pnpm run link` creates a symlink in `~/.local/bin/adsly` pointing at `dist/cli.js`. Make sure `~/.local/bin` is on your `PATH`. Alternatively run `pnpm link --global` if your pnpm supports it, or call the CLI directly with `node dist/cli.js ...`.
+
+To update later:
+
+```bash
+git pull
+pnpm install
+pnpm build
+```
 
 ## Login (optional, recommended)
 
@@ -23,6 +40,27 @@ adsly login
 ```
 
 Opens a Chromium window where you can sign in to Facebook; the session is stored in `~/.adsly/profile` and reused by every command. The public Ad Library often works without login, but logging in makes it more reliable. Set `ADSLY_HOME` to move the profile elsewhere.
+
+## Quick start
+
+```bash
+# 1. Teardown a brand: ads, details, creatives, landing pages, report.md
+adsly teardown skin1004 --pick 2 --limit 30
+
+# 2. Search a keyword (Indonesia by default)
+adsly search "jasa website" --limit 12
+
+# 3. Profile one advertiser by page name, page ID, or Ad Library URL
+adsly advertiser 106338831229463 --detail --download
+
+# 4. Inspect one ad by Library ID
+adsly ad 2307890703105576
+
+# 5. Download creatives for an existing research folder
+adsly creative ./adsly/skin1004-indonesia
+```
+
+Each command creates a folder under `./adsly/<slug>/` (or `--out <dir>`) containing `ads.json`, `ads.md`, `ads.csv`, and for teardowns also `report.md`, `creative/`, and `landing/`.
 
 ## Commands
 
@@ -144,7 +182,8 @@ A typical recorded ad includes: library ID, advertiser (page ID, name, URL, cate
 - EU transparency fields only exist for ads targeting EU audiences; other ads will have `details` without reach/payer values.
 - Landing pages are fetched like a bot; shops (Shopee, TikTok Shop, etc.) may show a verification page or block access. Screenshots and data reflect what the browser actually received.
 - Keep `--limit` modest and add pauses if you run large batches; Meta may rate-limit or captcha aggressive browsing. If Ad Library starts asking for login, run `adsly login`.
-- Playwright Chromium is installed at `~/Library/Caches/ms-playwright`; the session profile is at `~/.adsly/profile`.
+- Playwright's Chromium lives in its own cache (`~/Library/Caches/ms-playwright` on macOS, `~/.cache/ms-playwright` on Linux); the session profile is at `~/.adsly/profile` (override with `ADSLY_HOME`).
+- This project is not affiliated with Meta. You are responsible for how you use the scraped data and for complying with Meta's terms and applicable law.
 
 ## Project layout
 
