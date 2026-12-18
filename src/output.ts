@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { notFoundError } from './errors.js';
 import type { AdRecord, SearchMeta } from './types.js';
 import { buildAdsCsv, buildAdsMarkdown, buildTeardownReport, computeSummary } from './report.js';
 
@@ -40,8 +41,8 @@ export function writeResearchOutput(
 
 export function readResearch(dirAbs: string): { meta: SearchMeta; ads: AdRecord[] } {
   const file = path.join(dirAbs, 'ads.json');
-  if (!fs.existsSync(file)) throw new Error(`No ads.json found in ${dirAbs}`);
+  if (!fs.existsSync(file)) throw notFoundError(`No ads.json found in ${dirAbs}`);
   const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (!Array.isArray(data.ads)) throw new Error(`Invalid ads.json in ${dirAbs}`);
+  if (!Array.isArray(data.ads)) throw notFoundError(`Invalid ads.json in ${dirAbs}`);
   return { meta: data.meta, ads: data.ads };
 }

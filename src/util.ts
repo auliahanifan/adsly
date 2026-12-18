@@ -1,4 +1,11 @@
+let quietMode = process.env.ADSLY_QUIET === '1' || process.env.ADSLY_QUIET === 'true';
+
+export function setQuiet(value: boolean): void {
+  quietMode = value || process.env.ADSLY_QUIET === '1' || process.env.ADSLY_QUIET === 'true';
+}
+
 export function log(msg: string): void {
+  if (quietMode) return;
   process.stderr.write(`${msg}\n`);
 }
 

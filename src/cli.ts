@@ -2,8 +2,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { Command } from 'commander';
-import type { Page } from 'playwright';
+import { Command, CommanderError } from 'commander';
+import type { BrowserContext, Page } from 'playwright';
 import {
   buildSearchUrl,
   collectSearch,
@@ -15,16 +15,46 @@ import {
 import { getPage, isLoggedIn, launchPersistent } from './browser.js';
 import { DEFAULT_COUNTRY, DEFAULT_LIMIT, VERSION, profileDir } from './config.js';
 import { attachMediaResult, downloadAdMedia } from './creative.js';
+import { CliError, toCliError, usageError } from './errors.js';
+import { AGENT_GUIDE } from './guide.js';
 import { scrapeAdLandings } from './landing.js';
 import { resolveOutDir, readResearch, writeResearchOutput } from './output.js';
 import { computeSummary } from './report.js';
 import type { AdDetails, AdRecord, Filters, PageSuggestion, SearchMeta } from './types.js';
-import { log, parseList, slugify } from './util.js';
+import { log, parseList, setQuiet, slugify } from './util.js';
 
 const ALLOWED_PLATFORMS = new Set(['facebook', 'instagram', 'audience_network', 'messenger', 'threads', 'whatsapp']);
 
+export interface CliResult {
+  ok: true;
+  command: 'search' | 'advertiser' | 'teardown' | 'ad' | 'creative';
+  outDir: string;
+  files: string[];
+  title: string;
+  query: string | null;
+  advertiser: { pageId: string; name: string } | null;
+  counts: {
+    ads: number;
+    active: number;
+    inactive: number;
+    versions: number;
+    longestRunningDays: number | null;
+    avgDaysRunning: number | null;
+    medianDaysRunning: number | null;
+    uniqueLandingUrls: number;
+    landingsScraped: number;
+    landingsFailed: number;
+    creativeVideos: number;
+    creativeImages: number;
+    creativeFiles: number;
+  };
+  report: string | null;
+  totalResultsText: string | null;
+  warnings: string[];
+}
+
 function fail(message: string): never {
-  throw new Error(message);
+  throw usageError(message);
 }
 
 function parseFilters(opts: any): Filters {
@@ -41,7 +71,7 @@ function parseFilters(opts: any): Filters {
   const platforms = normalizePlatforms(parseList(opts.platform));
   for (const p of platforms) {
     if (!ALLOWED_PLATFORMS.has(p)) {
-      fail(`Unknown platform "${p}". Use: facebook, instagram, audience_network, messenger, threads`);
+      fail(`Unknown platform "${p}". Use: facebook, instagram, audience_network, messenger, threads, whatsapp`);
     }
   }
 
@@ -73,25 +103,96 @@ function parsePick(raw: string | number | undefined): number | undefined {
 }
 
 function filterLine(f: Filters): string {
-  const bits = [`country ${f.country}`, `status ${f.status}`, `media ${f.media}`, `platforms ${f.platforms.length ? f.platforms.join(',') : 'all'}`];
+  const bits = [
+    `country ${f.country}`,
+    `status ${f.status}`,
+    `media ${f.media}`,
+    `platforms ${f.platforms.length ? f.platforms.join(',') : 'all'}`,
+  ];
   if (f.startFrom) bits.push(`from ${f.startFrom}`);
   if (f.startTo) bits.push(`to ${f.startTo}`);
   return bits.join(' · ');
 }
 
-function summarizeMeta(meta: SearchMeta, ads: AdRecord[]): string {
-  const s = computeSummary(ads);
-  const bits = [`${s.totalAds} ads`, `${s.activeAds} active`, `${s.inactiveAds} inactive`];
-  if (s.longestRunningDays != null) bits.push(`longest ${s.longestRunningDays} days`);
-  if (meta.totalResultsText) bits.push(`${meta.totalResultsText} reported`);
-  return bits.join(' · ');
+function buildResult(args: {
+  command: CliResult['command'];
+  out: { dir: string; files: string[] };
+  meta: SearchMeta;
+  ads: AdRecord[];
+  report?: string | null;
+  warnings?: string[];
+}): CliResult {
+  const s = computeSummary(args.ads);
+  const report = args.report ?? null;
+  return {
+    ok: true,
+    command: args.command,
+    outDir: args.out.dir,
+    files: args.out.files.map((f) => path.join(args.out.dir, f)),
+    title: args.meta.title,
+    query: args.meta.query ?? null,
+    advertiser: args.meta.advertiser ? { pageId: args.meta.advertiser.pageId, name: args.meta.advertiser.name } : null,
+    counts: {
+      ads: s.totalAds,
+      active: s.activeAds,
+      inactive: s.inactiveAds,
+      versions: s.totalVersions,
+      longestRunningDays: s.longestRunningDays,
+      avgDaysRunning: s.avgDaysRunning,
+      medianDaysRunning: s.medianDaysRunning,
+      uniqueLandingUrls: s.uniqueLandingUrls,
+      landingsScraped: s.landingsScraped,
+      landingsFailed: s.landingsFailed,
+      creativeVideos: s.creativeVideos,
+      creativeImages: s.creativeImages,
+      creativeFiles: s.creativeVideos + s.creativeImages,
+    },
+    report,
+    totalResultsText: args.meta.totalResultsText ?? null,
+    warnings: [...new Set([...(args.meta.notices ?? []), ...(args.warnings ?? [])])],
+  };
 }
 
-function printSaved(dir: string, files: string[], summaryLine: string, footer?: string): void {
-  console.log(`\n✓ Saved to ${dir}`);
-  console.log(`  ${summaryLine}`);
-  console.log(`  Files: ${files.join(', ')}`);
-  if (footer) console.log(`  ${footer}`);
+function printHumanResult(res: CliResult): void {
+  const c = res.counts;
+  const bits = [`${c.ads} ads`, `${c.active} active`, `${c.inactive} inactive`];
+  if (c.longestRunningDays != null) bits.push(`longest ${c.longestRunningDays} days`);
+  if (res.totalResultsText) bits.push(`${res.totalResultsText} reported`);
+  if (res.command === 'teardown' || res.command === 'creative' || c.creativeFiles > 0) {
+    bits.push(`${c.uniqueLandingUrls} landing URLs`);
+    bits.push(`${c.creativeVideos} videos / ${c.creativeImages} images`);
+  }
+  console.log(`\n✓ Saved to ${res.outDir}`);
+  console.log(`  ${bits.join(' · ')}`);
+  console.log(`  Files: ${res.files.map((f) => path.relative(res.outDir, f)).join(', ')}`);
+  if (res.report) console.log(`  Report: ${res.report}`);
+  for (const w of res.warnings) console.log(`  Note: ${w}`);
+}
+
+async function guard(fn: () => Promise<void>, json: boolean): Promise<void> {
+  try {
+    await fn();
+  } catch (err) {
+    const e = toCliError(err);
+    process.exitCode = e.exitCode;
+    if (json) {
+      process.stdout.write(
+        JSON.stringify({ ok: false, error: { code: e.code, message: e.message, exitCode: e.exitCode } }, null, 2) + '\n'
+      );
+    } else {
+      log(`Error: ${e.message}`);
+    }
+  }
+}
+
+function runCommand(opts: any, fn: () => Promise<CliResult>): Promise<void> {
+  const json = Boolean(opts.json);
+  if (opts.quiet) setQuiet(true);
+  return guard(async () => {
+    const result = await fn();
+    if (json) process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    else printHumanResult(result);
+  }, json);
 }
 
 function applyDetails(ads: AdRecord[], map: Map<string, AdDetails>): void {
@@ -119,7 +220,11 @@ function enrichAdvertiserFromAds(adv: PageSuggestion, ads: AdRecord[]): PageSugg
 }
 
 function logCandidates(chosen: PageSuggestion, candidates: PageSuggestion[]): void {
-  log(`  Advertiser: ${chosen.name} (page ${chosen.pageId})${chosen.category ? ` · ${chosen.category}` : ''}${chosen.likes != null ? ` · ${chosen.likes.toLocaleString('en-US')} likes` : ''}`);
+  log(
+    `  Advertiser: ${chosen.name} (page ${chosen.pageId})${chosen.category ? ` · ${chosen.category}` : ''}${
+      chosen.likes != null ? ` · ${chosen.likes.toLocaleString('en-US')} likes` : ''
+    }`
+  );
   if (candidates.length > 1) {
     log('  Other matches (use --pick N or --page-id <id> to choose):');
     candidates.slice(0, 6).forEach((c, i) => {
@@ -129,9 +234,7 @@ function logCandidates(chosen: PageSuggestion, candidates: PageSuggestion[]): vo
   }
 }
 
-type PageTarget =
-  | { kind: 'id'; pageId: string; label: string }
-  | { kind: 'name'; name: string };
+type PageTarget = { kind: 'id'; pageId: string; label: string } | { kind: 'name'; name: string };
 
 function parseTarget(raw: string): PageTarget {
   const t = raw.trim();
@@ -177,7 +280,7 @@ async function resolveTarget(
 }
 
 async function downloadCreativesForAds(
-  ctx: import('playwright').BrowserContext,
+  ctx: BrowserContext,
   ads: AdRecord[],
   outDir: string,
   opts: { onProgress?: (done: number, total: number) => void } = {}
@@ -200,6 +303,9 @@ async function downloadCreativesForAds(
 
 function makeMeta(partial: Partial<SearchMeta> & Pick<SearchMeta, 'title' | 'command' | 'filters'>): SearchMeta {
   return {
+    tool: 'adsly',
+    toolVersion: VERSION,
+    schemaVersion: 1,
     title: partial.title,
     command: partial.command,
     query: partial.query ?? null,
@@ -230,6 +336,13 @@ function waitForEnter(prompt: string): Promise<void> {
 }
 
 async function cmdLogin(): Promise<void> {
+  if (!process.stdin.isTTY) {
+    throw new CliError(
+      'LOGIN_INTERACTIVE_REQUIRED',
+      'adsly login is interactive. Ask the human to run `adsly login` in a terminal.',
+      3
+    );
+  }
   const ctx = await launchPersistent({ headed: true });
   try {
     const page = await getPage(ctx);
@@ -241,20 +354,26 @@ async function cmdLogin(): Promise<void> {
       .catch(() => {});
     log('A Chromium window is open.');
     const already = await isLoggedIn(ctx);
-    log(already ? '✓ Facebook session found in this profile.' : 'No Facebook session yet. Log in inside the window if Ad Library asks you to.');
+    log(
+      already
+        ? '✓ Facebook session found in this profile.'
+        : 'No Facebook session yet. Log in inside the window if Ad Library asks you to.'
+    );
     await waitForEnter('When you are done, press Enter here to save the session and close the browser... ');
     const loggedIn = await isLoggedIn(ctx);
     if (loggedIn) {
       console.log(`✓ Session saved in ${profileDir()}`);
     } else {
-      console.log(`! No Facebook login cookie found. Profile is saved at ${profileDir()}; run \`adsly login\` again if you need to sign in.`);
+      console.log(
+        `! No Facebook login cookie found. Profile is saved at ${profileDir()}; run \`adsly login\` again if you need to sign in.`
+      );
     }
   } finally {
     await ctx.close().catch(() => {});
   }
 }
 
-async function cmdSearch(keyword: string, opts: any): Promise<void> {
+async function cmdSearch(keyword: string, opts: any): Promise<CliResult> {
   const filters = parseFilters(opts);
   const limit = parseLimit(opts.limit);
   const nowMs = Date.now();
@@ -276,6 +395,7 @@ async function cmdSearch(keyword: string, opts: any): Promise<void> {
       },
     });
     log(`  ${res.ads.length} ads collected${res.totalResultsText ? ` (${res.totalResultsText})` : ''}`);
+    const warnings: string[] = [];
 
     if (opts.detail && res.ads.length > 0) {
       log('Fetching ad details (transparency, payer, reach)...');
@@ -288,6 +408,7 @@ async function cmdSearch(keyword: string, opts: any): Promise<void> {
       });
       applyDetails(res.ads, map);
       log(`  got details for ${map.size} ads`);
+      if (map.size < res.ads.length) warnings.push(`details captured for ${map.size} of ${res.ads.length} ads`);
     }
 
     await page.close().catch(() => {});
@@ -301,6 +422,7 @@ async function cmdSearch(keyword: string, opts: any): Promise<void> {
         },
       });
       log(`  ${r.files} files downloaded${r.errors ? ` (${r.errors} errors)` : ''}`);
+      if (r.errors > 0) warnings.push(`${r.errors} creative downloads failed`);
     }
 
     const meta = makeMeta({
@@ -314,13 +436,13 @@ async function cmdSearch(keyword: string, opts: any): Promise<void> {
       notices: res.notices,
     });
     const out = writeResearchOutput(outDir, meta, res.ads);
-    printSaved(out.dir, out.files, summarizeMeta(meta, res.ads));
+    return buildResult({ command: 'search', out, meta, ads: res.ads, warnings });
   } finally {
     await ctx.close().catch(() => {});
   }
 }
 
-async function cmdAdvertiser(target: string, opts: any): Promise<void> {
+async function cmdAdvertiser(target: string, opts: any): Promise<CliResult> {
   const filters = parseFilters(opts);
   const limit = parseLimit(opts.limit);
   const pick = parsePick(opts.pick);
@@ -346,6 +468,16 @@ async function cmdAdvertiser(target: string, opts: any): Promise<void> {
       },
     });
     log(`  ${res.ads.length} ads collected${res.totalResultsText ? ` (${res.totalResultsText})` : ''}`);
+    const warnings: string[] = [];
+    if (res.ads.length === 0) {
+      log('  0 ads for this advertiser with the current filters.');
+      if (resolved.candidates.length > 1 && parseTarget(target).kind === 'name') {
+        log('  Try another match with --pick N or --page-id <id>, or relax --status / --country / --media.');
+      } else {
+        log('  Try relaxing --status / --country / --media / --start-from.');
+      }
+      warnings.push('0 ads found for this advertiser with the current filters');
+    }
 
     if (opts.detail && res.ads.length > 0) {
       log('Fetching ad details...');
@@ -357,6 +489,7 @@ async function cmdAdvertiser(target: string, opts: any): Promise<void> {
         },
       });
       applyDetails(res.ads, map);
+      if (map.size < res.ads.length) warnings.push(`details captured for ${map.size} of ${res.ads.length} ads`);
     }
     advertiser = enrichAdvertiserFromAds(advertiser, res.ads);
     await page.close().catch(() => {});
@@ -370,6 +503,7 @@ async function cmdAdvertiser(target: string, opts: any): Promise<void> {
         },
       });
       log(`  ${r.files} files downloaded${r.errors ? ` (${r.errors} errors)` : ''}`);
+      if (r.errors > 0) warnings.push(`${r.errors} creative downloads failed`);
     }
 
     const meta = makeMeta({
@@ -385,54 +519,7 @@ async function cmdAdvertiser(target: string, opts: any): Promise<void> {
       advertiserCandidates: resolved.candidates.slice(0, 8),
     });
     const out = writeResearchOutput(outDir, meta, res.ads);
-    printSaved(out.dir, out.files, summarizeMeta(meta, res.ads));
-  } finally {
-    await ctx.close().catch(() => {});
-  }
-}
-
-async function cmdAd(libraryId: string, opts: any): Promise<void> {
-  if (!/^\d+$/.test(libraryId)) fail('libraryId must be numeric (e.g. 2307890703105576)');
-  const country = String(opts.country ?? DEFAULT_COUNTRY).trim().toUpperCase();
-  const nowMs = Date.now();
-  const ctx = await launchPersistent({ headed: Boolean(opts.headed) });
-  try {
-    const page = await getPage(ctx);
-    log(`Fetching ad ${libraryId} (country ${country})...`);
-    let result;
-    try {
-      result = await collectSingleAd(page, libraryId, country, nowMs);
-    } finally {
-      await page.close().catch(() => {});
-    }
-    const ad = result.ad;
-    if (result.details) ad.details = result.details;
-    log(`  ${ad.pageName} · started ${ad.startDate ?? '?'} · ${ad.daysRunning ?? '?'} days · ${ad.mediaType}`);
-
-    const outDir = resolveOutDir(opts.out, `ad-${libraryId}`);
-    if (opts.creatives !== false) {
-      log('Downloading creatives...');
-      const r = await downloadAdMedia(ctx, ad, outDir);
-      attachMediaResult(ad, r);
-      log(`  ${r.files.length} files downloaded${r.errors.length ? ` (${r.errors.length} errors)` : ''}`);
-    }
-    if (opts.landing !== false) {
-      log('Scraping landing page...');
-      const r = await scrapeAdLandings(ctx, [ad], outDir, { max: 10, concurrency: 2, onProgress: (d, t, url, ok) => log(`  landing ${d}/${t} ${ok ? 'ok' : 'failed'} — ${url}`) });
-      log(`  ${r.ok}/${r.attempted} landing pages scraped`);
-    }
-
-    const meta = makeMeta({
-      title: `Ad ${libraryId} — ${ad.pageName}`,
-      command: 'ad',
-      query: libraryId,
-      filters: { country, status: 'all', media: 'all', platforms: [] },
-      createdAt: new Date(nowMs).toISOString(),
-      sourceUrls: [result.finalUrl],
-    });
-    meta.advertiser = advertiserSuggestionFromAd(ad);
-    const out = writeResearchOutput(outDir, meta, [ad]);
-    printSaved(out.dir, out.files, summarizeMeta(meta, [ad]));
+    return buildResult({ command: 'advertiser', out, meta, ads: res.ads, warnings });
   } finally {
     await ctx.close().catch(() => {});
   }
@@ -452,7 +539,61 @@ function advertiserSuggestionFromAd(ad: AdRecord): PageSuggestion {
   };
 }
 
-async function cmdTeardown(brand: string, opts: any): Promise<void> {
+async function cmdAd(libraryId: string, opts: any): Promise<CliResult> {
+  if (!/^\d+$/.test(libraryId)) fail('libraryId must be numeric (e.g. 2307890703105576)');
+  const country = String(opts.country ?? DEFAULT_COUNTRY).trim().toUpperCase();
+  const nowMs = Date.now();
+  const ctx = await launchPersistent({ headed: Boolean(opts.headed) });
+  try {
+    const page = await getPage(ctx);
+    log(`Fetching ad ${libraryId} (country ${country})...`);
+    let result;
+    try {
+      result = await collectSingleAd(page, libraryId, country, nowMs);
+    } finally {
+      await page.close().catch(() => {});
+    }
+    const ad = result.ad;
+    if (result.details) ad.details = result.details;
+    log(`  ${ad.pageName} · started ${ad.startDate ?? '?'} · ${ad.daysRunning ?? '?'} days · ${ad.mediaType}`);
+    const warnings: string[] = [];
+
+    const outDir = resolveOutDir(opts.out, `ad-${libraryId}`);
+    if (opts.creatives !== false) {
+      log('Downloading creatives...');
+      const r = await downloadAdMedia(ctx, ad, outDir);
+      attachMediaResult(ad, r);
+      log(`  ${r.files.length} files downloaded${r.errors.length ? ` (${r.errors.length} errors)` : ''}`);
+      if (r.errors.length > 0) warnings.push(`${r.errors.length} creative downloads failed`);
+    }
+    if (opts.landing !== false) {
+      log('Scraping landing page...');
+      const r = await scrapeAdLandings(ctx, [ad], outDir, {
+        max: 10,
+        concurrency: 2,
+        onProgress: (d, t, url, ok) => log(`  landing ${d}/${t} ${ok ? 'ok' : 'failed'} — ${url}`),
+      });
+      log(`  ${r.ok}/${r.attempted} landing pages scraped`);
+      if (r.failed > 0) warnings.push(`${r.failed} landing page(s) failed to scrape`);
+    }
+
+    const meta = makeMeta({
+      title: `Ad ${libraryId} — ${ad.pageName}`,
+      command: 'ad',
+      query: libraryId,
+      filters: { country, status: 'all', media: 'all', platforms: [] },
+      createdAt: new Date(nowMs).toISOString(),
+      sourceUrls: [result.finalUrl],
+    });
+    meta.advertiser = advertiserSuggestionFromAd(ad);
+    const out = writeResearchOutput(outDir, meta, [ad]);
+    return buildResult({ command: 'ad', out, meta, ads: [ad], warnings });
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
+async function cmdTeardown(brand: string, opts: any): Promise<CliResult> {
   const filters = parseFilters(opts);
   const limit = parseLimit(opts.limit);
   const pick = parsePick(opts.pick);
@@ -496,6 +637,7 @@ async function cmdTeardown(brand: string, opts: any): Promise<void> {
       },
     });
     log(`  ${res.ads.length} ads collected${res.totalResultsText ? ` (${res.totalResultsText})` : ''}`);
+    const warnings: string[] = [];
     if (res.ads.length === 0) {
       log('  0 ads for this advertiser with the current filters.');
       if (resolved.candidates.length > 1 && !opts.pageId) {
@@ -503,6 +645,7 @@ async function cmdTeardown(brand: string, opts: any): Promise<void> {
       } else {
         log('  Try relaxing --status / --country / --media / --start-from.');
       }
+      warnings.push('0 ads found for this advertiser with the current filters');
     }
 
     if (opts.detail !== false && res.ads.length > 0) {
@@ -516,6 +659,7 @@ async function cmdTeardown(brand: string, opts: any): Promise<void> {
       });
       applyDetails(res.ads, map);
       log(`  got details for ${map.size} ads`);
+      if (map.size < res.ads.length) warnings.push(`details captured for ${map.size} of ${res.ads.length} ads`);
     }
     advertiser = enrichAdvertiserFromAds(advertiser, res.ads);
     await page.close().catch(() => {});
@@ -530,6 +674,7 @@ async function cmdTeardown(brand: string, opts: any): Promise<void> {
         },
       });
       log(`  ${r.files} files downloaded${r.errors ? ` (${r.errors} errors)` : ''}`);
+      if (r.errors > 0) warnings.push(`${r.errors} creative downloads failed`);
     }
 
     if (opts.landing !== false && res.ads.length > 0) {
@@ -540,6 +685,7 @@ async function cmdTeardown(brand: string, opts: any): Promise<void> {
         onProgress: (d, t, u, ok) => log(`  landing ${d}/${t} ${ok ? 'ok' : 'failed'} — ${u}`),
       });
       log(`  ${r.ok}/${r.attempted} landing pages scraped`);
+      if (r.failed > 0) warnings.push(`${r.failed} landing page(s) failed to scrape`);
     }
 
     const meta = makeMeta({
@@ -555,15 +701,20 @@ async function cmdTeardown(brand: string, opts: any): Promise<void> {
       advertiserCandidates: resolved.candidates.slice(0, 8),
     });
     const out = writeResearchOutput(outDir, meta, res.ads, { teardown: true });
-    const s = computeSummary(res.ads);
-    const footer = `Report: ${path.join(out.dir, 'report.md')} · ${s.uniqueLandingUrls} landing URLs · ${s.creativeVideos} videos / ${s.creativeImages} images`;
-    printSaved(out.dir, out.files, summarizeMeta(meta, res.ads), footer);
+    return buildResult({
+      command: 'teardown',
+      out,
+      meta,
+      ads: res.ads,
+      report: path.join(out.dir, 'report.md'),
+      warnings,
+    });
   } finally {
     await ctx.close().catch(() => {});
   }
 }
 
-async function cmdCreative(target: string, opts: any): Promise<void> {
+async function cmdCreative(target: string, opts: any): Promise<CliResult> {
   const country = String(opts.country ?? DEFAULT_COUNTRY).trim().toUpperCase();
   const looksLikeDir = fs.existsSync(target) && fs.statSync(target).isDirectory();
   const ctx = await launchPersistent({ headed: Boolean(opts.headed) });
@@ -579,8 +730,14 @@ async function cmdCreative(target: string, opts: any): Promise<void> {
       });
       const teardown = fs.existsSync(path.join(dirAbs, 'report.md'));
       const out = writeResearchOutput(dirAbs, research.meta, research.ads, { teardown });
-      printSaved(out.dir, out.files, `${r.files} creative files downloaded${r.errors ? ` · ${r.errors} errors` : ''}`);
-      return;
+      return buildResult({
+        command: 'creative',
+        out,
+        meta: research.meta,
+        ads: research.ads,
+        report: teardown ? path.join(out.dir, 'report.md') : null,
+        warnings: r.errors > 0 ? [`${r.errors} creative downloads failed`] : [],
+      });
     }
 
     if (!/^\d+$/.test(target)) fail('creative target must be a research folder (with ads.json) or a numeric Library ID');
@@ -617,10 +774,23 @@ async function cmdCreative(target: string, opts: any): Promise<void> {
       ads = [ad];
     }
     const out = writeResearchOutput(outDir, meta, ads);
-    printSaved(out.dir, out.files, `${r.files.length} creative files downloaded${r.errors.length ? ` · ${r.errors.length} errors` : ''}`);
+    return buildResult({
+      command: 'creative',
+      out,
+      meta,
+      ads,
+      report: null,
+      warnings: r.errors.length > 0 ? [`${r.errors.length} creative downloads failed`] : [],
+    });
   } finally {
     await ctx.close().catch(() => {});
   }
+}
+
+function addAgentOptions(cmd: Command): Command {
+  return cmd
+    .option('--json', 'Print a machine-readable JSON result to stdout', false)
+    .option('--quiet', 'Suppress progress logs on stderr', false);
 }
 
 function addFilterOptions(cmd: Command): Command {
@@ -628,21 +798,12 @@ function addFilterOptions(cmd: Command): Command {
     .option('-c, --country <code>', 'Country code (default ID; use ALL for all countries)', DEFAULT_COUNTRY)
     .option('-s, --status <status>', 'Active status: active | inactive | all', 'active')
     .option('-m, --media <type>', 'Media type: all | video | image', 'all')
-    .option('-p, --platform <list>', 'Platforms, comma-separated: facebook,instagram,audience_network,messenger,threads')
+    .option('-p, --platform <list>', 'Platforms, comma-separated: facebook,instagram,audience_network,messenger,threads,whatsapp')
     .option('--start-from <YYYY-MM-DD>', 'Only ads started on or after this date')
     .option('--start-to <YYYY-MM-DD>', 'Only ads started on or before this date')
     .option('-l, --limit <n>', `Maximum number of ads to collect (0 = all, default ${DEFAULT_LIMIT})`, String(DEFAULT_LIMIT))
     .option('-o, --out <dir>', 'Research folder (default ./adsly/<slug>)')
     .option('--headed', 'Show the browser window', false);
-}
-
-async function guard(fn: () => Promise<void>): Promise<void> {
-  try {
-    await fn();
-  } catch (err) {
-    process.exitCode = 1;
-    log(`Error: ${(err as Error).message}`);
-  }
 }
 
 const program = new Command();
@@ -652,62 +813,98 @@ program
   .version(VERSION, '-V, --version');
 
 program
+  .command('guide')
+  .description('Print a compact guide for coding agents (commands, JSON output, exit codes)')
+  .action(() => {
+    process.stdout.write(AGENT_GUIDE);
+  });
+
+program
   .command('login')
-  .description('Open a browser to log in to Facebook and save the session for adsly')
-  .action(() => guard(cmdLogin));
+  .description('Open a browser to log in to Facebook and save the session (interactive, human only)')
+  .action(() => guard(cmdLogin, false));
 
-const searchCmd = addFilterOptions(
-  program
-    .command('search <keyword>')
-    .description('Search Meta Ad Library by keyword and save results')
-    .option('--detail', 'Fetch ad details (transparency, payer, reach) for each ad', false)
-    .option('--download', 'Download creative media (videos, images, thumbnails)', false)
+const searchCmd = addAgentOptions(
+  addFilterOptions(
+    program
+      .command('search <keyword>')
+      .description('Search Meta Ad Library by keyword and save results')
+      .option('--detail', 'Fetch ad details (transparency, payer, reach) for each ad', false)
+      .option('--download', 'Download creative media (videos, images, thumbnails)', false)
+  )
 );
-searchCmd.action((keyword: string, opts: any) => guard(() => cmdSearch(keyword, opts)));
+searchCmd.action((keyword: string, opts: any) => runCommand(opts, () => cmdSearch(keyword, opts)));
 
-const advertiserCmd = addFilterOptions(
-  program
-    .command('advertiser <target>')
-    .description('Fetch ads from one advertiser (page name, page ID, or Ad Library URL)')
-    .option('--pick <n>', 'Pick candidate N when the advertiser name is ambiguous')
-    .option('--detail', 'Fetch ad details (transparency, payer, reach) for each ad', false)
-    .option('--download', 'Download creative media (videos, images, thumbnails)', false)
+const advertiserCmd = addAgentOptions(
+  addFilterOptions(
+    program
+      .command('advertiser <target>')
+      .description('Fetch ads from one advertiser (page name, page ID, or Ad Library URL)')
+      .option('--pick <n>', 'Pick candidate N when the advertiser name is ambiguous')
+      .option('--detail', 'Fetch ad details (transparency, payer, reach) for each ad', false)
+      .option('--download', 'Download creative media (videos, images, thumbnails)', false)
+  )
 );
-advertiserCmd.action((target: string, opts: any) => guard(() => cmdAdvertiser(target, opts)));
+advertiserCmd.action((target: string, opts: any) => runCommand(opts, () => cmdAdvertiser(target, opts)));
 
-program
-  .command('ad <libraryId>')
-  .description('Fetch one ad by Library ID with details, creatives, and its landing page')
-  .option('-c, --country <code>', 'Country context (default ID)', DEFAULT_COUNTRY)
-  .option('-o, --out <dir>', 'Research folder (default ./adsly/ad-<libraryId>)')
-  .option('--no-creatives', 'Skip downloading creative media')
-  .option('--no-landing', 'Skip scraping the landing page')
-  .option('--headed', 'Show the browser window', false)
-  .action((libraryId: string, opts: any) => guard(() => cmdAd(libraryId, opts)));
-
-const teardownCmd = addFilterOptions(
+const adCmd = addAgentOptions(
   program
-    .command('teardown <brand>')
-    .description('Full brand teardown: ads, details, creatives, landing pages, and report.md')
-    .option('--page-id <id>', 'Advertiser page ID (skips name resolution)')
-    .option('--pick <n>', 'Pick candidate N when the advertiser name is ambiguous')
-    .option('--no-detail', 'Skip fetching ad details (transparency, payer, reach)')
+    .command('ad <libraryId>')
+    .description('Fetch one ad by Library ID with details, creatives, and its landing page')
+    .option('-c, --country <code>', 'Country context (default ID)', DEFAULT_COUNTRY)
+    .option('-o, --out <dir>', 'Research folder (default ./adsly/ad-<libraryId>)')
     .option('--no-creatives', 'Skip downloading creative media')
-    .option('--no-landing', 'Skip scraping landing pages')
-    .option('--max-landings <n>', 'Maximum unique landing URLs to scrape', '30')
+    .option('--no-landing', 'Skip scraping the landing page')
+    .option('--headed', 'Show the browser window', false)
 );
-teardownCmd.action((brand: string, opts: any) => guard(() => cmdTeardown(brand, opts)));
+adCmd.action((libraryId: string, opts: any) => runCommand(opts, () => cmdAd(libraryId, opts)));
 
-program
-  .command('creative <target>')
-  .description('Download creative media for a Library ID or every ad in a research folder')
-  .option('-c, --country <code>', 'Country context for a Library ID (default ID)', DEFAULT_COUNTRY)
-  .option('-o, --out <dir>', 'Research folder for a Library ID (default ./adsly/ad-<libraryId>)')
-  .option('--headed', 'Show the browser window', false)
-  .action((target: string, opts: any) => guard(() => cmdCreative(target, opts)));
+const teardownCmd = addAgentOptions(
+  addFilterOptions(
+    program
+      .command('teardown <brand>')
+      .description('Full brand teardown: ads, details, creatives, landing pages, and report.md')
+      .option('--page-id <id>', 'Advertiser page ID (skips name resolution)')
+      .option('--pick <n>', 'Pick candidate N when the advertiser name is ambiguous')
+      .option('--no-detail', 'Skip fetching ad details (transparency, payer, reach)')
+      .option('--no-creatives', 'Skip downloading creative media')
+      .option('--no-landing', 'Skip scraping landing pages')
+      .option('--max-landings <n>', 'Maximum unique landing URLs to scrape', '30')
+  )
+);
+teardownCmd.action((brand: string, opts: any) => runCommand(opts, () => cmdTeardown(brand, opts)));
+
+const creativeCmd = addAgentOptions(
+  program
+    .command('creative <target>')
+    .description('Download creative media for a Library ID or every ad in a research folder')
+    .option('-c, --country <code>', 'Country context for a Library ID (default ID)', DEFAULT_COUNTRY)
+    .option('-o, --out <dir>', 'Research folder for a Library ID (default ./adsly/ad-<libraryId>)')
+    .option('--headed', 'Show the browser window', false)
+);
+creativeCmd.action((target: string, opts: any) => runCommand(opts, () => cmdCreative(target, opts)));
 
 program.showHelpAfterError();
-program.parseAsync(process.argv).catch((err) => {
-  process.exitCode = 1;
-  log(`Error: ${(err as Error).message}`);
-});
+program.exitOverride();
+for (const cmd of program.commands) cmd.exitOverride();
+
+try {
+  await program.parseAsync(process.argv);
+} catch (err) {
+  if (err instanceof CommanderError) {
+    if (err.exitCode === 0) {
+      process.exitCode = 0;
+    } else {
+      if (process.argv.includes('--json')) {
+        process.stdout.write(
+          JSON.stringify({ ok: false, error: { code: 'USAGE', message: err.message, exitCode: 2 } }, null, 2) + '\n'
+        );
+      }
+      process.exitCode = 2;
+    }
+  } else {
+    const e = toCliError(err);
+    process.exitCode = e.exitCode;
+    log(`Error: ${e.message}`);
+  }
+}

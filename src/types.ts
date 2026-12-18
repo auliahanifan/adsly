@@ -160,6 +160,9 @@ export interface Filters {
 }
 
 export interface SearchMeta {
+  tool?: string;
+  toolVersion?: string;
+  schemaVersion?: number;
   title: string;
   command: 'search' | 'advertiser' | 'teardown' | 'ad';
   query: string | null;

@@ -1,4 +1,5 @@
 import type { Page, Response } from 'playwright';
+import { loginRequiredError, notFoundError, usageError } from './errors.js';
 import {
   extractDetails,
   extractSearchConnection,
@@ -157,7 +158,7 @@ export async function collectSearch(
     if (orderedAds().length === 0) {
       const body = await page.evaluate(() => document.body.innerText.slice(0, 500)).catch(() => '');
       if (/log in|masuk/i.test(body) && !/results/i.test(body)) {
-        throw new Error('Ad Library is asking for a login. Run `adsly login` first, then try again.');
+        throw loginRequiredError('Ad Library is asking for a login. Ask the human to run `adsly login`, then try again.');
       }
       log('  No results captured yet, trying to scroll...');
     }
@@ -268,11 +269,11 @@ export async function resolveAdvertiser(
   }
 
   if (candidates.length === 0) {
-    throw new Error(`Could not find an advertiser matching "${name}". Try a page ID or Ad Library URL instead.`);
+    throw notFoundError(`Could not find an advertiser matching "${name}". Try a page ID or Ad Library URL instead.`);
   }
   if (pick) {
     if (pick < 1 || pick > candidates.length) {
-      throw new Error(`--pick ${pick} is out of range. Found ${candidates.length} advertiser candidates.`);
+      throw usageError(`--pick ${pick} is out of range. Found ${candidates.length} advertiser candidates.`);
     }
     return { chosen: candidates[pick - 1], candidates };
   }
@@ -324,16 +325,19 @@ export async function enrichDetails(
   const total = Math.min(count, opts.max ?? Number.MAX_SAFE_INTEGER);
 
   for (let i = 0; i < total; i++) {
+    // Register the response waiter before clicking so a fast response is never missed.
+    const respP = page.waitForResponse(isDetailResponse, { timeout: 8000 }).catch(() => null);
     const clicked = await buttons
       .nth(i)
       .click({ timeout: 5000 })
       .then(() => true)
       .catch(() => false);
-    if (!clicked) continue;
+    if (!clicked) {
+      await respP;
+      continue;
+    }
 
-    const res = await page
-      .waitForResponse(isDetailResponse, { timeout: 8000 })
-      .catch(() => null);
+    const res = await respP;
     if (res) {
       try {
         const json = await res.json();
@@ -396,7 +400,7 @@ export async function collectSingleAd(
     rawAd = await extractFromSsr();
   }
   if (!rawAd) {
-    throw new Error(`Ad ${libraryId} was not found (it may be removed or unavailable in country ${country}).`);
+    throw notFoundError(`Ad ${libraryId} was not found (it may be removed or unavailable in country ${country}).`);
   }
 
   let details: AdDetails | null = null;

@@ -41,6 +41,8 @@ adsly login
 
 Opens a Chromium window where you can sign in to Facebook; the session is stored in `~/.adsly/profile` and reused by every command. The public Ad Library often works without login, but logging in makes it more reliable. Set `ADSLY_HOME` to move the profile elsewhere.
 
+> `adsly login` is interactive and must be run by a human in a terminal. When it detects no TTY (for example when an agent runs it), it exits with code `3` and asks the human to run it.
+
 ## Quick start
 
 ```bash
@@ -61,6 +63,47 @@ adsly creative ./adsly/skin1004-indonesia
 ```
 
 Each command creates a folder under `./adsly/<slug>/` (or `--out <dir>`) containing `ads.json`, `ads.md`, `ads.csv`, and for teardowns also `report.md`, `creative/`, and `landing/`.
+
+## Agent usage
+
+`adsly` is designed to be driven by coding agents. Run `adsly guide` for a compact machine-oriented guide.
+
+- Pass `--json --quiet` to every command (`search`, `advertiser`, `teardown`, `ad`, `creative`). stdout becomes a single JSON object with absolute paths and counts; progress logs on stderr are suppressed.
+- On success, the JSON envelope is:
+
+```json
+{
+  "ok": true,
+  "command": "teardown",
+  "outDir": "/abs/path/adsly/brand",
+  "files": ["/abs/path/adsly/brand/ads.json", "..."],
+  "title": "Teardown: Brand",
+  "query": "brand",
+  "advertiser": { "pageId": "123", "name": "Brand" },
+  "counts": {
+    "ads": 30, "active": 30, "inactive": 0, "versions": 32,
+    "longestRunningDays": 356, "avgDaysRunning": 120, "medianDaysRunning": 90,
+    "uniqueLandingUrls": 12, "landingsScraped": 11, "landingsFailed": 1,
+    "creativeVideos": 10, "creativeImages": 25, "creativeFiles": 35
+  },
+  "report": "/abs/path/adsly/brand/report.md",
+  "totalResultsText": "~100 results",
+  "warnings": []
+}
+```
+
+- On failure, stdout is still JSON when `--json` is passed: `{"ok":false,"error":{"code":"USAGE","message":"...","exitCode":2}}`.
+- Exit codes: `0` success, `1` unexpected error (`ERROR`), `2` usage error (`USAGE`), `3` login required or login needs a human (`LOGIN_REQUIRED` / `LOGIN_INTERACTIVE_REQUIRED`), `4` not found (`NOT_FOUND`).
+- `ads.json` meta includes `tool`, `toolVersion`, and `schemaVersion` (`1`).
+- Typical agent pattern:
+
+```bash
+result=$(adsly search "jasa website" --limit 5 --json --quiet)
+out=$(printf '%s' "$result" | jq -r '.outDir')
+jq '.ads[] | {libraryId, pageName, daysRunning, ctaText}' "$out/ads.json"
+```
+
+- If the CLI exits with code `3`, ask the human to run `adsly login` in their terminal. Do not attempt to log in from the agent.
 
 ## Commands
 
@@ -89,6 +132,8 @@ Options:
 | `--detail` | Open every ad's detail modal for transparency, payer, EU/BR reach |
 | `--download` | Download creative media into `creative/` |
 | `--headed` | Show the browser window |
+| `--json` | Print a machine-readable JSON result to stdout |
+| `--quiet` | Suppress progress logs on stderr |
 
 ### `adsly advertiser <target>`
 
