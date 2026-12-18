@@ -75,7 +75,7 @@ export async function downloadAdMedia(
   ctx: BrowserContext,
   ad: AdRecord,
   outDirAbs: string,
-  options: { images?: boolean; videos?: boolean } = {}
+  options: { images?: boolean; videos?: boolean; skipExisting?: boolean } = {}
 ): Promise<MediaDownloadResult> {
   const includeImages = options.images !== false;
   const includeVideos = options.videos !== false;
@@ -93,8 +93,29 @@ export async function downloadAdMedia(
   const relDir = path.posix.join('creative', ad.libraryId);
   const files: string[] = [];
   const errors: string[] = [];
+  let existingFiles: string[] = [];
+  if (options.skipExisting) {
+    try {
+      existingFiles = fs.readdirSync(adDirAbs);
+    } catch {
+      existingFiles = [];
+    }
+  }
 
   for (const task of tasks) {
+    if (options.skipExisting) {
+      const existing = existingFiles.find((f) => f.startsWith(`${task.baseName}.`));
+      if (existing) {
+        try {
+          if (fs.statSync(path.join(adDirAbs, existing)).size > 0) {
+            files.push(path.posix.join(relDir, existing));
+            continue;
+          }
+        } catch {
+          // re-download below
+        }
+      }
+    }
     let saved = false;
     for (const url of task.candidates) {
       try {

@@ -68,7 +68,7 @@ Each command creates a folder under `./adsly/<slug>/` (or `--out <dir>`) contain
 
 `adsly` is designed to be driven by coding agents. Run `adsly guide` for a compact machine-oriented guide.
 
-- Pass `--json` to any data command (`search`, `advertiser`, `resolve`, `teardown`, `ad`, `creative`). It implies `--quiet`: stdout becomes a single JSON object with absolute paths and counts, and progress logs on stderr are suppressed. The flag can go before or after the subcommand, or set `ADSLY_JSON=1`. `ADSLY_QUIET=1`, `ADSLY_OUT=<base dir>`, and `ADSLY_HOME=<dir>` are also supported.
+- Pass `--json` to any data command (`search`, `advertiser`, `resolve`, `teardown`, `ad`, `creative`, `batch`). It implies `--quiet`: stdout becomes a single JSON object with absolute paths and counts, and progress logs on stderr are suppressed. The flag can go before or after the subcommand, or set `ADSLY_JSON=1`. `ADSLY_QUIET=1`, `ADSLY_OUT=<base dir>`, and `ADSLY_HOME=<dir>` are also supported.
 - `adsly guide` prints a compact guide for coding agents. `adsly info` prints command, option, envelope, and exit-code metadata as JSON.
 - On success, the JSON envelope is:
 
@@ -139,6 +139,7 @@ Options:
 | `--headed` | Show the browser window |
 | `--json` | Print a machine-readable JSON result to stdout |
 | `--quiet` | Suppress progress logs on stderr |
+| `--concurrency <n>` | Parallel media downloads / landing scrapes (1-16, default 4) |
 
 ### `adsly resolve <target>`
 
@@ -190,12 +191,36 @@ Extra options on top of the filter options:
 | `--no-creatives` | Skip creative downloads |
 | `--no-landing` | Skip landing page scraping |
 | `--max-landings <n>` | Max unique landing URLs to scrape (default `30`) |
+| `--concurrency <n>` | Parallel media downloads and landing scrapes (1-16, default 4) |
 
 If the brand name is ambiguous, `adsly` prints the candidates (with page IDs and likes) and picks the exact-name match first. Pass `--pick N` or `--page-id` to use another page.
 
+### `adsly batch <manifest>`
+
+Run several adsly jobs from a JSON manifest with bounded concurrency. Use `-` to read the manifest from stdin. Each job runs as an isolated child process with `--json --quiet`, so parallel Chromium sessions and profile-lock fallback behave like separate CLI calls.
+
+```json
+{
+  "jobs": [
+    { "command": "search", "target": "jasa website", "options": { "limit": 5 } },
+    { "command": "teardown", "target": "skin1004", "options": { "pick": 2, "limit": 10, "noCreatives": true } },
+    { "command": "resolve", "target": "smart growth society", "options": { "country": "ID" } }
+  ]
+}
+```
+
+```bash
+adsly batch jobs.json --concurrency 3 --json
+adsly batch - --json < jobs.json
+```
+
+Options: `command` is one of `search`, `advertiser`, `teardown`, `ad`, `creative`, `resolve`; `target` is the positional argument; `options` maps camelCase CLI flags to values (`country`, `limit`, `pick`, `pageId`, `detail`, `download`, `noCreatives`, `noLanding`, `noDetail`, `maxLandings`, `out`, ...). Batch concurrency is 1-8 (default 2).
+
+Result envelope: `{ ok, command: "batch", total, succeeded, failed, jobs: [...] }`. Each job entry has `index`, `command`, `target`, `ok`, `exitCode`, and either `result` (the normal JSON envelope) or `error`. Exit code is `0` when all jobs succeed, `1` when any job fails (with `error.code: "JOB_FAILED"`).
+
 ### `adsly creative <target>`
 
-Download creatives (videos, images, thumbnails) for every ad in a research folder, or for a single Library ID.
+Download creatives (videos, images, thumbnails) for every ad in a research folder, or for a single Library ID. Existing non-empty creative files are skipped, so reruns are fast. Downloads run in parallel with `--concurrency`.
 
 ```bash
 adsly creative ./adsly/skin1004-indonesia

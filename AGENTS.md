@@ -23,7 +23,8 @@ adsly search "kopi" --limit 2 --json --quiet
 Every data command (`search`, `advertiser`, `teardown`, `ad`, `creative`) must:
 
 - Accept `--json` and `--quiet` anywhere (global program options plus subcommand options, and `ADSLY_JSON` / `ADSLY_QUIET` env vars). `--json` implies `--quiet`. With `--json`, stdout is exactly one JSON object (success envelope or error envelope), never mixed with progress text. Progress goes to stderr via `log()` from `src/util.ts`.
-- Return the `CliResult` envelope defined in `src/cli.ts`: `ok`, `command`, absolute `outDir`, absolute `files`, `title`, `query`, `advertiser`, `advertiserCandidates`, `counts`, `report`, `totalResultsText`, `warnings`. Keep `resolve` (advertiser candidates only) and `info` (CLI metadata JSON) working.
+- Return the `CliResult` envelope defined in `src/cli.ts`: `ok`, `command`, absolute `outDir`, absolute `files`, `title`, `query`, `advertiser`, `advertiserCandidates`, `counts`, `report`, `totalResultsText`, `warnings`. Keep `resolve` (advertiser candidates only), `info` (CLI metadata JSON), and `batch` (runs child CLI jobs from a JSON manifest with bounded concurrency; exit 1 + `error.code: JOB_FAILED` when any job fails) working.
+- Media downloads run with `mapLimit` concurrency (`--concurrency`, default 4); `creative` mode passes `skipExisting: true` so existing non-empty files are reused instead of redownloaded.
 - Use `CliError` from `src/errors.ts` with stable exit codes: `0` ok (including 0 ads found), `1` ERROR, `2` USAGE, `3` LOGIN_REQUIRED / LOGIN_INTERACTIVE_REQUIRED, `4` NOT_FOUND.
 - Never prompt interactively. `login` is the only interactive command and must refuse non-TTY stdin with exit code 3.
 - Persist full data to `outDir/ads.json` and raw-free data to `outDir/ads.compact.json`; stdout only carries paths/counts, not ad payloads.

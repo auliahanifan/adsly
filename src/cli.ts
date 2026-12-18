@@ -1,7 +1,9 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { Command, CommanderError } from 'commander';
 import type { BrowserContext, Page } from 'playwright';
 import {
@@ -15,13 +17,13 @@ import {
 import { getPage, isLoggedIn, launchPersistent, usedEphemeralProfile } from './browser.js';
 import { DEFAULT_COUNTRY, DEFAULT_LIMIT, VERSION, profileDir } from './config.js';
 import { attachMediaResult, downloadAdMedia } from './creative.js';
-import { CliError, toCliError, usageError } from './errors.js';
+import { CliError, notFoundError, toCliError, usageError } from './errors.js';
 import { AGENT_GUIDE } from './guide.js';
 import { scrapeAdLandings } from './landing.js';
 import { resolveOutDir, readResearch, resetGeneratedDirs, writeResearchOutput } from './output.js';
 import { computeSummary } from './report.js';
 import type { AdDetails, AdRecord, Filters, PageSuggestion, SearchMeta } from './types.js';
-import { log, parseList, setQuiet, slugify } from './util.js';
+import { log, mapLimit, parseList, safeJsonParse, setQuiet, slugify, truncate } from './util.js';
 
 const ALLOWED_PLATFORMS = new Set(['facebook', 'instagram', 'audience_network', 'messenger', 'threads', 'whatsapp']);
 
@@ -106,6 +108,12 @@ function parsePick(raw: string | number | undefined): number | undefined {
   if (raw == null || raw === '') return undefined;
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1) fail('--pick must be a positive integer');
+  return n;
+}
+
+function parseConcurrency(raw: any, fallback = 4, max = 16): number {
+  const n = Number(raw ?? fallback);
+  if (!Number.isInteger(n) || n < 1 || n > max) fail(`--concurrency must be an integer between 1 and ${max}`);
   return n;
 }
 
@@ -309,21 +317,22 @@ async function downloadCreativesForAds(
   ctx: BrowserContext,
   ads: AdRecord[],
   outDir: string,
-  opts: { onProgress?: (done: number, total: number) => void } = {}
+  opts: { onProgress?: (done: number, total: number) => void; concurrency?: number; skipExisting?: boolean } = {}
 ): Promise<{ files: number; errors: number }> {
   let files = 0;
   let errors = 0;
-  for (let i = 0; i < ads.length; i++) {
-    const ad = ads[i];
-    const res = await downloadAdMedia(ctx, ad, outDir);
+  let done = 0;
+  await mapLimit(ads, opts.concurrency ?? 4, async (ad) => {
+    const res = await downloadAdMedia(ctx, ad, outDir, { skipExisting: opts.skipExisting });
     attachMediaResult(ad, res);
     files += res.files.length;
     if (res.errors.length > 0) {
       errors += res.errors.length;
       log(`  ! ${ad.libraryId}: ${res.errors[0]}`);
     }
-    opts.onProgress?.(i + 1, ads.length);
-  }
+    done++;
+    opts.onProgress?.(done, ads.length);
+  });
   return { files, errors };
 }
 
@@ -402,6 +411,7 @@ async function cmdLogin(): Promise<void> {
 async function cmdSearch(keyword: string, opts: any): Promise<CliResult> {
   const filters = parseFilters(opts);
   const limit = parseLimit(opts.limit);
+  const concurrency = parseConcurrency(opts.concurrency);
   const nowMs = Date.now();
   const ctx = await launchPersistent({ headed: Boolean(opts.headed) });
   try {
@@ -444,6 +454,7 @@ async function cmdSearch(keyword: string, opts: any): Promise<CliResult> {
     if (opts.download && res.ads.length > 0) {
       log('Downloading creatives...');
       const r = await downloadCreativesForAds(ctx, res.ads, outDir, {
+        concurrency,
         onProgress: (d, t) => {
           if (d % 5 === 0 || d === t) log(`  creatives ${d}/${t} ads`);
         },
@@ -473,6 +484,7 @@ async function cmdAdvertiser(target: string, opts: any): Promise<CliResult> {
   const filters = parseFilters(opts);
   const limit = parseLimit(opts.limit);
   const pick = parsePick(opts.pick);
+  const concurrency = parseConcurrency(opts.concurrency);
   const nowMs = Date.now();
   const ctx = await launchPersistent({ headed: Boolean(opts.headed) });
   try {
@@ -526,6 +538,7 @@ async function cmdAdvertiser(target: string, opts: any): Promise<CliResult> {
     if (opts.download && res.ads.length > 0) {
       log('Downloading creatives...');
       const r = await downloadCreativesForAds(ctx, res.ads, outDir, {
+        concurrency,
         onProgress: (d, t) => {
           if (d % 5 === 0 || d === t) log(`  creatives ${d}/${t} ads`);
         },
@@ -569,6 +582,7 @@ function advertiserSuggestionFromAd(ad: AdRecord): PageSuggestion {
 
 async function cmdAd(libraryId: string, opts: any): Promise<CliResult> {
   if (!/^\d+$/.test(libraryId)) fail('libraryId must be numeric (e.g. 2307890703105576)');
+  const concurrency = parseConcurrency(opts.concurrency);
   const country = String(opts.country ?? DEFAULT_COUNTRY).trim().toUpperCase();
   const nowMs = Date.now();
   const ctx = await launchPersistent({ headed: Boolean(opts.headed) });
@@ -599,7 +613,7 @@ async function cmdAd(libraryId: string, opts: any): Promise<CliResult> {
       log('Scraping landing page...');
       const r = await scrapeAdLandings(ctx, [ad], outDir, {
         max: 10,
-        concurrency: 2,
+        concurrency,
         onProgress: (d, t, url, ok) => log(`  landing ${d}/${t} ${ok ? 'ok' : 'failed'} — ${url}`),
       });
       log(`  ${r.ok}/${r.attempted} landing pages scraped`);
@@ -626,6 +640,7 @@ async function cmdTeardown(brand: string, opts: any): Promise<CliResult> {
   const filters = parseFilters(opts);
   const limit = parseLimit(opts.limit);
   const pick = parsePick(opts.pick);
+  const concurrency = parseConcurrency(opts.concurrency);
   const maxLandings = Number(opts.maxLandings ?? 30);
   if (!Number.isFinite(maxLandings) || maxLandings < 1) fail('--max-landings must be >= 1');
   const nowMs = Date.now();
@@ -699,6 +714,7 @@ async function cmdTeardown(brand: string, opts: any): Promise<CliResult> {
     if (opts.creatives !== false && res.ads.length > 0) {
       log('Downloading creatives (videos, images, thumbnails)...');
       const r = await downloadCreativesForAds(ctx, res.ads, outDir, {
+        concurrency,
         onProgress: (d, t) => {
           if (d % 5 === 0 || d === t) log(`  creatives ${d}/${t} ads`);
         },
@@ -711,7 +727,7 @@ async function cmdTeardown(brand: string, opts: any): Promise<CliResult> {
       log('Scraping landing pages...');
       const r = await scrapeAdLandings(ctx, res.ads, outDir, {
         max: maxLandings,
-        concurrency: 3,
+        concurrency,
         onProgress: (d, t, u, ok) => log(`  landing ${d}/${t} ${ok ? 'ok' : 'failed'} — ${u}`),
       });
       log(`  ${r.ok}/${r.attempted} landing pages scraped`);
@@ -746,6 +762,7 @@ async function cmdTeardown(brand: string, opts: any): Promise<CliResult> {
 }
 
 async function cmdCreative(target: string, opts: any): Promise<CliResult> {
+  const concurrency = parseConcurrency(opts.concurrency);
   const country = String(opts.country ?? DEFAULT_COUNTRY).trim().toUpperCase();
   const looksLikeDir = fs.existsSync(target) && fs.statSync(target).isDirectory();
   const ctx = await launchPersistent({ headed: Boolean(opts.headed) });
@@ -755,6 +772,8 @@ async function cmdCreative(target: string, opts: any): Promise<CliResult> {
       const research = readResearch(dirAbs);
       log(`Downloading creatives for ${research.ads.length} ads from ${dirAbs}...`);
       const r = await downloadCreativesForAds(ctx, research.ads, dirAbs, {
+        concurrency,
+        skipExisting: true,
         onProgress: (d, t) => {
           if (d % 5 === 0 || d === t) log(`  creatives ${d}/${t} ads`);
         },
@@ -784,7 +803,7 @@ async function cmdCreative(target: string, opts: any): Promise<CliResult> {
     const ad = result.ad;
     if (result.details) ad.details = result.details;
     const outDir = resolveOutDir(opts.out, `ad-${target}`);
-    const r = await downloadAdMedia(ctx, ad, outDir);
+    const r = await downloadAdMedia(ctx, ad, outDir, { skipExisting: true });
     attachMediaResult(ad, r);
 
     // Merge into existing research data in the same folder if present.
@@ -887,6 +906,136 @@ async function cmdResolve(target: string, opts: any): Promise<{ result: ResolveR
   } finally {
     await ctx.close().catch(() => {});
   }
+}
+
+const BATCH_COMMANDS = new Set(['search', 'advertiser', 'teardown', 'ad', 'creative', 'resolve']);
+
+interface BatchJob {
+  command: string;
+  target: string;
+  options: Record<string, unknown>;
+}
+
+function readBatchJobs(manifestPath: string): BatchJob[] {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(manifestPath === '-' ? 0 : path.resolve(manifestPath), 'utf8');
+  } catch (err) {
+    throw notFoundError(`Cannot read batch manifest "${manifestPath}": ${(err as Error).message.split('\n')[0]}`);
+  }
+  const parsed = safeJsonParse<any>(raw);
+  if (!parsed || !Array.isArray(parsed.jobs) || parsed.jobs.length === 0) {
+    fail('Batch manifest must be JSON: {"jobs":[{"command":"search","target":"...","options":{...}}]}');
+  }
+  return parsed.jobs.map((j: any, i: number) => {
+    const idx = i + 1;
+    if (!j || typeof j !== 'object' || Array.isArray(j)) fail(`Job ${idx}: must be an object`);
+    const command = String(j.command ?? '');
+    if (!BATCH_COMMANDS.has(command)) {
+      fail(`Job ${idx}: unsupported command "${command}". Use one of: ${[...BATCH_COMMANDS].join(', ')}`);
+    }
+    if (typeof j.target !== 'string' || !j.target.trim()) fail(`Job ${idx}: "target" must be a non-empty string`);
+    if (j.options != null && (typeof j.options !== 'object' || Array.isArray(j.options))) {
+      fail(`Job ${idx}: "options" must be an object`);
+    }
+    return { command, target: j.target, options: j.options || {} };
+  });
+}
+
+function optionsToArgs(options: Record<string, unknown>): string[] {
+  const args: string[] = [];
+  for (const [k, v] of Object.entries(options)) {
+    if (v == null || v === false) continue;
+    const flag = `--${k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())}`;
+    if (v === true) {
+      args.push(flag);
+      continue;
+    }
+    if (Array.isArray(v)) {
+      args.push(flag, v.map(String).join(','));
+      continue;
+    }
+    if (typeof v === 'object') fail(`Batch option "${k}" must be a string, number, boolean, or array`);
+    args.push(flag, String(v));
+  }
+  return args;
+}
+
+function runBatchJob(job: BatchJob, index: number, cliPath: string): Promise<any> {
+  return new Promise((resolve) => {
+    const args = [cliPath, job.command, job.target, '--json', '--quiet', ...optionsToArgs(job.options)];
+    let stdout = '';
+    let stderr = '';
+    const child = spawn(process.execPath, args, {
+      cwd: process.cwd(),
+      env: { ...process.env, ADSLY_JSON: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.on('data', (d) => {
+      stdout += d.toString();
+    });
+    child.stderr.on('data', (d) => {
+      if (stderr.length < 2000) stderr += d.toString();
+    });
+    child.on('error', (err) => {
+      resolve({
+        index,
+        command: job.command,
+        target: job.target,
+        ok: false,
+        exitCode: 1,
+        error: { code: 'ERROR', message: err.message, exitCode: 1 },
+      });
+    });
+    child.on('close', (code) => {
+      const exitCode = code ?? 1;
+      const parsed = safeJsonParse<any>(stdout.trim());
+      if (exitCode === 0 && parsed && parsed.ok === true) {
+        resolve({ index, command: job.command, target: job.target, ok: true, exitCode: 0, result: parsed });
+      } else {
+        resolve({
+          index,
+          command: job.command,
+          target: job.target,
+          ok: false,
+          exitCode,
+          error: parsed?.error ?? {
+            code: 'ERROR',
+            message: truncate(stderr.trim() || `Job exited with code ${exitCode}`, 400),
+            exitCode,
+          },
+          ...(parsed && parsed.ok === true ? { result: parsed } : {}),
+        });
+      }
+    });
+  });
+}
+
+async function cmdBatch(manifestPath: string, opts: any): Promise<{ payload: any; human: string; exitCode: number }> {
+  const concurrency = parseConcurrency(opts.concurrency, 2, 8);
+  const jobs = readBatchJobs(manifestPath);
+  const cliPath = fileURLToPath(import.meta.url);
+  log(`Batch: ${jobs.length} jobs · concurrency ${concurrency}`);
+  let done = 0;
+  const results = await mapLimit(jobs, concurrency, async (job, i) => {
+    const r = await runBatchJob(job, i + 1, cliPath);
+    done++;
+    log(`  [${done}/${jobs.length}] ${r.ok ? 'ok' : 'failed'} · ${job.command} ${job.target}`);
+    return r;
+  });
+  const succeeded = results.filter((r) => r.ok).length;
+  const failed = results.length - succeeded;
+  const payload: any = { ok: failed === 0, command: 'batch', total: results.length, succeeded, failed, jobs: results };
+  if (failed > 0) payload.error = { code: 'JOB_FAILED', message: `${failed} of ${results.length} jobs failed`, exitCode: 1 };
+  const lines = [`Batch finished: ${succeeded}/${results.length} jobs succeeded`];
+  for (const r of results) {
+    if (r.ok) {
+      lines.push(`  [${r.index}] ok   ${r.command} ${r.target}${r.result?.outDir ? ` -> ${r.result.outDir}` : ''}`);
+    } else {
+      lines.push(`  [${r.index}] FAIL ${r.command} ${r.target}: ${r.error?.message ?? 'failed'}`);
+    }
+  }
+  return { payload, human: lines.join('\n'), exitCode: failed > 0 ? 1 : 0 };
 }
 
 function buildCliInfo(): Record<string, unknown> {
@@ -1000,6 +1149,7 @@ const searchCmd = addAgentOptions(
       .description('Search Meta Ad Library by keyword and save results')
       .option('--detail', 'Fetch ad details (transparency, payer, reach) for each ad', false)
       .option('--download', 'Download creative media (videos, images, thumbnails)', false)
+      .option('--concurrency <n>', 'Parallel media downloads (1-16, default 4)', '4')
   )
 );
 searchCmd.addHelpText(
@@ -1017,6 +1167,7 @@ const advertiserCmd = addAgentOptions(
       .option('--pick <n>', 'Pick candidate N when the advertiser name is ambiguous')
       .option('--detail', 'Fetch ad details (transparency, payer, reach) for each ad', false)
       .option('--download', 'Download creative media (videos, images, thumbnails)', false)
+      .option('--concurrency <n>', 'Parallel media downloads (1-16, default 4)', '4')
   )
 );
 advertiserCmd.addHelpText(
@@ -1056,6 +1207,7 @@ const adCmd = addAgentOptions(
     .option('-o, --out <dir>', 'Research folder (default ./adsly/ad-<libraryId>)')
     .option('--no-creatives', 'Skip downloading creative media')
     .option('--no-landing', 'Skip scraping the landing page')
+    .option('--concurrency <n>', 'Parallel landing page scrapes (1-16, default 4)', '4')
     .option('--headed', 'Show the browser window', false)
 );
 adCmd.addHelpText(
@@ -1075,6 +1227,7 @@ const teardownCmd = addAgentOptions(
       .option('--no-creatives', 'Skip downloading creative media')
       .option('--no-landing', 'Skip scraping landing pages')
       .option('--max-landings <n>', 'Maximum unique landing URLs to scrape', '30')
+      .option('--concurrency <n>', 'Parallel media downloads and landing scrapes (1-16, default 4)', '4')
   )
 );
 teardownCmd.addHelpText(
@@ -1089,6 +1242,7 @@ const creativeCmd = addAgentOptions(
     .description('Download creative media for a Library ID or every ad in a research folder')
     .option('-c, --country <code>', 'Country context for a Library ID (default ID)', DEFAULT_COUNTRY)
     .option('-o, --out <dir>', 'Research folder for a Library ID (default ./adsly/ad-<libraryId>)')
+    .option('--concurrency <n>', 'Parallel media downloads (1-16, default 4)', '4')
     .option('--headed', 'Show the browser window', false)
 );
 creativeCmd.addHelpText(
@@ -1096,6 +1250,28 @@ creativeCmd.addHelpText(
   '\nExamples:\n  adsly creative ./adsly/skin1004-indonesia --json\n  adsly creative 2307890703105576 --json\n' + AGENT_HINT
 );
 creativeCmd.action((target: string, opts: any, cmd: Command) => runCommand(opts, cmd, () => cmdCreative(target, opts)));
+
+const batchCmd = addAgentOptions(
+  program
+    .command('batch <manifest>')
+    .description('Run multiple adsly jobs from a JSON manifest with bounded concurrency (use - for stdin)')
+    .option('-c, --concurrency <n>', 'Parallel jobs (1-8, default 2)', '2')
+);
+batchCmd.addHelpText(
+  'after',
+  '\nManifest:\n  {"jobs":[{"command":"search","target":"jasa website","options":{"limit":5}},{"command":"teardown","target":"skin1004","options":{"pick":2,"limit":10}}]}\n\nExamples:\n  adsly batch jobs.json --json\n  printf \'{"jobs":[...]}\' | adsly batch - --json\n' +
+    AGENT_HINT
+);
+batchCmd.action(async (manifest: string, opts: any, cmd: Command) => {
+  const { json, quiet } = agentFlags(opts, cmd);
+  if (quiet) setQuiet(true);
+  await guard(async () => {
+    const out = await cmdBatch(manifest, opts);
+    if (json) process.stdout.write(JSON.stringify(out.payload, null, 2) + '\n');
+    else console.log(out.human);
+    if (out.exitCode !== 0) process.exitCode = out.exitCode;
+  }, json);
+});
 
 program.showHelpAfterError();
 program.exitOverride();

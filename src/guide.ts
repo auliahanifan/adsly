@@ -31,6 +31,7 @@ machine-readable with \`--json\`, predictable exit codes.
 | \`adsly teardown <brand> [opts]\` | Full brand report + creatives + landing pages |
 | \`adsly ad <libraryId> [opts]\` | One ad + details + creatives + landing page |
 | \`adsly creative <folder\\|libraryId> [opts]\` | Download media for existing ads |
+| \`adsly batch <manifest\\|-> [opts]\` | Run multiple jobs from a JSON manifest with bounded concurrency |
 | \`adsly guide\` | This guide |
 | \`adsly info\` | Command/option/envelope metadata as JSON |
 | \`adsly login\` | Human-only: sign in to Facebook in a browser window |
@@ -47,6 +48,7 @@ machine-readable with \`--json\`, predictable exit codes.
 - \`--headed\` show the browser window (debug only)
 - \`--json\` machine-readable stdout (implies \`--quiet\`)
 - \`--quiet\` suppress progress on stderr
+- \`--concurrency <n>\` parallel media downloads / landing scrapes (1-16, default 4)
 
 ### Command specific
 
@@ -55,7 +57,8 @@ machine-readable with \`--json\`, predictable exit codes.
 - \`resolve\`: \`--country <code>\`
 - \`teardown\`: \`--page-id <id>\`, \`--pick <n>\`, \`--no-detail\`, \`--no-creatives\`, \`--no-landing\`, \`--max-landings <n>\` (default 30)
 - \`ad\`: \`--country <code>\`, \`--out <dir>\`, \`--no-creatives\`, \`--no-landing\`
-- \`creative\`: \`--country <code>\`, \`--out <dir>\` (only used for Library ID targets)
+- \`creative\`: \`--country <code>\`, \`--out <dir>\` (only used for Library ID targets); skips files that already exist
+- \`batch\`: \`--concurrency <n>\` parallel jobs (1-8, default 2); manifest is \`{"jobs":[{"command":"search|advertiser|teardown|ad|creative|resolve","target":"...","options":{...}}]}\`; option keys are camelCase CLI flags (country, limit, pick, pageId, detail, download, noCreatives, noLanding, noDetail, maxLandings, out, ...); use \`-\` to read the manifest from stdin
 
 ## Environment variables
 
@@ -106,6 +109,11 @@ Success:
 }
 \`\`\`
 
+\`adsly batch\` returns \`{ ok, command: "batch", total, succeeded, failed, jobs: [...] }\`.
+Each job entry has \`index, command, target, ok, exitCode\` plus \`result\` (its normal
+JSON envelope) or \`error\`. Batch exits \`0\` when all jobs succeed, \`1\` when any job
+fails and adds \`error: { code: "JOB_FAILED" }\`.
+
 Failure (stdout is still JSON when \`--json\` is passed):
 
 \`\`\`json
@@ -152,6 +160,23 @@ adsly advertiser 106338831229463 --detail --json
 adsly teardown "skin1004" --pick 2 --limit 10 --no-creatives --json
 adsly ad 2307890703105576 --json
 adsly creative ./adsly/skin1004-indonesia --json
+adsly teardown 106338831229463 --limit 10 --concurrency 6 --json
+\`\`\`
+
+Batch manifest example (\`jobs.json\`):
+
+\`\`\`json
+{
+  "jobs": [
+    { "command": "search", "target": "jasa website", "options": { "limit": 5 } },
+    { "command": "teardown", "target": "skin1004", "options": { "pick": 2, "limit": 10, "noCreatives": true } },
+    { "command": "resolve", "target": "smart growth society", "options": { "country": "ID" } }
+  ]
+}
+\`\`\`
+
+\`\`\`bash
+adsly batch jobs.json --concurrency 3 --json
 \`\`\`
 
 Typical agent pattern:
