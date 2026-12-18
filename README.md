@@ -1,0 +1,163 @@
+# adsly
+
+Meta Ad Library research CLI. Search ads, tear down a brand page end-to-end, download creatives, and scrape landing pages into an AI-ready research folder.
+
+Built with Node.js + TypeScript and Playwright (Chromium). It reads Meta's own page data (SSR JSON + the same GraphQL pagination the Ad Library UI calls), not fragile CSS scraping.
+
+## Install
+
+```bash
+cd ~/Dev/adsly
+pnpm install
+pnpm exec playwright install chromium   # one-time browser download
+pnpm build
+pnpm run link                           # symlinks adsly into ~/.local/bin
+```
+
+> `pnpm link --global` is not supported by this machine's Volta setup, so `pnpm run link` creates the symlink directly in `~/.local/bin` (already on PATH). Make sure `~/.local/bin` is in your `PATH`.
+
+## Login (optional, recommended)
+
+```bash
+adsly login
+```
+
+Opens a Chromium window where you can sign in to Facebook; the session is stored in `~/.adsly/profile` and reused by every command. The public Ad Library often works without login, but logging in makes it more reliable. Set `ADSLY_HOME` to move the profile elsewhere.
+
+## Commands
+
+### `adsly search <keyword>`
+
+Search the Ad Library by keyword.
+
+```bash
+adsly search "skincare" --limit 30
+adsly search "kopi" --media video --platform facebook,instagram --status active
+adsly search "protein" --country US --status inactive --start-from 2026-01-01 --start-to 2026-06-30
+adsly search "skincare" --detail --download
+```
+
+Options:
+
+| Flag | Description |
+| --- | --- |
+| `-c, --country <code>` | Country code, default `ID`; `ALL` for all countries |
+| `-s, --status <status>` | `active` (default), `inactive`, or `all` |
+| `-m, --media <type>` | `all` (default), `video`, `image` |
+| `-p, --platform <list>` | Comma-separated: `facebook,instagram,audience_network,messenger,threads,whatsapp` |
+| `--start-from`, `--start-to` | Date range `YYYY-MM-DD` |
+| `-l, --limit <n>` | Max ads (default `30`, `0` = all) |
+| `-o, --out <dir>` | Research folder (default `./adsly/search-<keyword>`) |
+| `--detail` | Open every ad's detail modal for transparency, payer, EU/BR reach |
+| `--download` | Download creative media into `creative/` |
+| `--headed` | Show the browser window |
+
+### `adsly advertiser <target>`
+
+Fetch active ads from one advertiser. `target` can be a page name (resolved via Ad Library typeahead), a numeric page ID, or an Ad Library URL containing `view_all_page_id`.
+
+```bash
+adsly advertiser skin1004
+adsly advertiser 106338831229463 --detail --download
+adsly advertiser skin1004 --pick 2      # choose another typeahead match
+```
+
+Supports the same filter options as `search`.
+
+### `adsly ad <libraryId>`
+
+Fetch one ad by Library ID: full ad data, detail modal data (transparency/payer), creative downloads, and landing page scrape (all distinct links, up to 10).
+
+```bash
+adsly ad 2307890703105576
+adsly ad 2307890703105576 --country US --no-landing --no-creatives
+```
+
+### `adsly teardown <brand>`
+
+Full brand teardown: resolve advertiser → collect ads → details → creative downloads → landing page scrape → `report.md` + `ads.json` + `ads.csv` + `ads.md`.
+
+```bash
+adsly teardown skin1004
+adsly teardown skin1004 --pick 2 --limit 50 --max-landings 20
+adsly teardown skin1004 --page-id 106338831229463 --status all --limit 100
+```
+
+Extra options on top of the filter options:
+
+| Flag | Description |
+| --- | --- |
+| `--page-id <id>` | Skip name resolution and use this advertiser page ID |
+| `--pick <n>` | Choose candidate N from the typeahead list printed on screen |
+| `--no-detail` | Skip opening ad detail modals |
+| `--no-creatives` | Skip creative downloads |
+| `--no-landing` | Skip landing page scraping |
+| `--max-landings <n>` | Max unique landing URLs to scrape (default `30`) |
+
+If the brand name is ambiguous, `adsly` prints the candidates (with page IDs and likes) and picks the exact-name match first. Pass `--pick N` or `--page-id` to use another page.
+
+### `adsly creative <target>`
+
+Download creatives (videos, images, thumbnails) for every ad in a research folder, or for a single Library ID.
+
+```bash
+adsly creative ./adsly/skin1004-indonesia
+adsly creative 2307890703105576
+```
+
+## Output folders
+
+Each research run creates a folder like `./adsly/<slug>/` and keeps run data beside generated assets.
+
+For `search` / `advertiser`:
+
+- `ads.json` — complete structured data (meta, filters, summary, ads with raw snapshot + details + landing results)
+- `ads.md` — readable ad-by-ad swipe file, sorted by longest running
+- `ads.csv` — one row per ad (good for spreadsheets)
+
+For `teardown`:
+
+- everything above, plus:
+- `report.md` — key numbers, top long-running ads, swipe copy, creative mix, CTA/platform breakdown, landing pages & offers, copy themes
+- `creative/<libraryId>/` — `video-1.mp4`, `image-1.jpg`, `thumb-1.jpg`, `card-N-image.jpg`, etc.
+- `landing/` — `NN-domain.jpg` screenshots (landing metadata lives in `ads.json` under each ad's `landingResults`)
+
+For `ad`:
+
+- `ads.json`, `ads.md`, `ads.csv` for the single ad, plus `creative/<libraryId>/` and `landing/`
+
+A typical recorded ad includes: library ID, advertiser (page ID, name, URL, categories, likes), active status, start/end dates, days running, platforms, display format, media type, body copy, title, caption, CTA text/type, link URL/domain/description, images, videos (HD/SD/preview), card items, version count, spend/currency, impressions text, transparency fields (EU reach, BR reach, payer/beneficiary, targeted countries), landing page data (title, meta, headings, visible text, CTAs, links, contact/checkout/social links, forms, tracking pixels, prices, product offers from JSON-LD, screenshot path), creative file list, and the raw Facebook snapshot.
+
+## How it works
+
+- **Page 1 ads** come from the streamed SSR JSON blobs embedded in the Ad Library HTML (`search_results_connection`).
+- **More ads** are collected by scrolling and capturing the `AdLibrarySearchPaginationQuery` GraphQL responses.
+- **Detail data** is captured by clicking each card's "See ad details" button and reading the `AdLibraryAdDetailsQuery` response keyed by its `adArchiveID`.
+- **Single ad** (`adsly ad`) reads the deep-link SSR payload (`deeplink_ad_archive`) from `?id=<libraryId>`.
+- **Advertiser resolution** uses the Ad Library typeahead query (`useAdLibraryTypeaheadSuggestionDataSourceQuery`).
+- **Landing pages** are opened in real Chromium pages (1440px wide) with a 30s navigation timeout, then extracted and screenshotted.
+
+## Notes & limits
+
+- Meta changes the Ad Library UI/data shapes from time to time. The core queries are isolated in `src/gql.ts` (parsing) and `src/adlibrary.ts` (capture).
+- "This ad has multiple versions" is recorded as `versionsCount` (`collation_count`). Meta shows one representative version per collation; individual versions are not exposed in the listing payloads this CLI reads.
+- EU transparency fields only exist for ads targeting EU audiences; other ads will have `details` without reach/payer values.
+- Landing pages are fetched like a bot; shops (Shopee, TikTok Shop, etc.) may show a verification page or block access. Screenshots and data reflect what the browser actually received.
+- Keep `--limit` modest and add pauses if you run large batches; Meta may rate-limit or captcha aggressive browsing. If Ad Library starts asking for login, run `adsly login`.
+- Playwright Chromium is installed at `~/Library/Caches/ms-playwright`; the session profile is at `~/.adsly/profile`.
+
+## Project layout
+
+```
+src/
+  cli.ts          command definitions and workflows
+  adlibrary.ts    search collection, detail capture, typeahead resolution, single ad
+  gql.ts          GraphQL/SSR payload parsing and normalization
+  browser.ts      persistent Chromium context
+  creative.ts     media task builder + downloads
+  landing.ts      landing page scrape + batch orchestration
+  report.ts       summary, Markdown, CSV, teardown report
+  output.ts       research folder read/write
+  types.ts        shared types
+  config.ts, util.ts
+```
