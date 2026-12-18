@@ -12,13 +12,13 @@ import {
   normalizePlatforms,
   resolveAdvertiser,
 } from './adlibrary.js';
-import { getPage, isLoggedIn, launchPersistent } from './browser.js';
+import { getPage, isLoggedIn, launchPersistent, usedEphemeralProfile } from './browser.js';
 import { DEFAULT_COUNTRY, DEFAULT_LIMIT, VERSION, profileDir } from './config.js';
 import { attachMediaResult, downloadAdMedia } from './creative.js';
 import { CliError, toCliError, usageError } from './errors.js';
 import { AGENT_GUIDE } from './guide.js';
 import { scrapeAdLandings } from './landing.js';
-import { resolveOutDir, readResearch, writeResearchOutput } from './output.js';
+import { resolveOutDir, readResearch, resetGeneratedDirs, writeResearchOutput } from './output.js';
 import { computeSummary } from './report.js';
 import type { AdDetails, AdRecord, Filters, PageSuggestion, SearchMeta } from './types.js';
 import { log, parseList, setQuiet, slugify } from './util.js';
@@ -33,6 +33,13 @@ export interface CliResult {
   title: string;
   query: string | null;
   advertiser: { pageId: string; name: string } | null;
+  advertiserCandidates: {
+    pick: number;
+    pageId: string;
+    name: string;
+    category: string | null;
+    likes: number | null;
+  }[];
   counts: {
     ads: number;
     active: number;
@@ -121,9 +128,12 @@ function buildResult(args: {
   ads: AdRecord[];
   report?: string | null;
   warnings?: string[];
+  candidates?: PageSuggestion[];
 }): CliResult {
   const s = computeSummary(args.ads);
   const report = args.report ?? null;
+  const warnings = [...(args.meta.notices ?? []), ...(args.warnings ?? [])];
+  if (usedEphemeralProfile()) warnings.push('Main adsly profile was busy; ran with a temporary logged-out profile');
   return {
     ok: true,
     command: args.command,
@@ -132,6 +142,13 @@ function buildResult(args: {
     title: args.meta.title,
     query: args.meta.query ?? null,
     advertiser: args.meta.advertiser ? { pageId: args.meta.advertiser.pageId, name: args.meta.advertiser.name } : null,
+    advertiserCandidates: (args.candidates ?? []).map((c, i) => ({
+      pick: i + 1,
+      pageId: c.pageId,
+      name: c.name,
+      category: c.category,
+      likes: c.likes,
+    })),
     counts: {
       ads: s.totalAds,
       active: s.activeAds,
@@ -149,7 +166,7 @@ function buildResult(args: {
     },
     report,
     totalResultsText: args.meta.totalResultsText ?? null,
-    warnings: [...new Set([...(args.meta.notices ?? []), ...(args.warnings ?? [])])],
+    warnings: [...new Set(warnings)],
   };
 }
 
@@ -185,9 +202,18 @@ async function guard(fn: () => Promise<void>, json: boolean): Promise<void> {
   }
 }
 
-function runCommand(opts: any, fn: () => Promise<CliResult>): Promise<void> {
-  const json = Boolean(opts.json);
-  if (opts.quiet) setQuiet(true);
+function agentFlags(opts: any, cmd?: Command): { json: boolean; quiet: boolean } {
+  const merged = cmd && typeof cmd.optsWithGlobals === 'function' ? cmd.optsWithGlobals() : opts || {};
+  const truthy = (v: unknown): boolean => v === true || ['1', 'true', 'yes'].includes(String(v ?? '').toLowerCase());
+  const globals = program.opts ? program.opts() : {};
+  const json = Boolean(opts?.json) || Boolean(merged?.json) || Boolean(globals?.json) || truthy(process.env.ADSLY_JSON);
+  const quiet = Boolean(opts?.quiet) || Boolean(merged?.quiet) || Boolean(globals?.quiet) || truthy(process.env.ADSLY_QUIET) || json;
+  return { json, quiet };
+}
+
+function runCommand(opts: any, cmd: Command | undefined, fn: () => Promise<CliResult>): Promise<void> {
+  const { json, quiet } = agentFlags(opts, cmd);
+  if (quiet) setQuiet(true);
   return guard(async () => {
     const result = await fn();
     if (json) process.stdout.write(JSON.stringify(result, null, 2) + '\n');
@@ -413,6 +439,7 @@ async function cmdSearch(keyword: string, opts: any): Promise<CliResult> {
 
     await page.close().catch(() => {});
     const outDir = resolveOutDir(opts.out, `search-${slugify(keyword)}`);
+    resetGeneratedDirs(outDir);
 
     if (opts.download && res.ads.length > 0) {
       log('Downloading creatives...');
@@ -495,6 +522,7 @@ async function cmdAdvertiser(target: string, opts: any): Promise<CliResult> {
     await page.close().catch(() => {});
 
     const outDir = resolveOutDir(opts.out, `advertiser-${slugify(advertiser.name)}`);
+    resetGeneratedDirs(outDir);
     if (opts.download && res.ads.length > 0) {
       log('Downloading creatives...');
       const r = await downloadCreativesForAds(ctx, res.ads, outDir, {
@@ -519,7 +547,7 @@ async function cmdAdvertiser(target: string, opts: any): Promise<CliResult> {
       advertiserCandidates: resolved.candidates.slice(0, 8),
     });
     const out = writeResearchOutput(outDir, meta, res.ads);
-    return buildResult({ command: 'advertiser', out, meta, ads: res.ads, warnings });
+    return buildResult({ command: 'advertiser', out, meta, ads: res.ads, warnings, candidates: resolved.candidates });
   } finally {
     await ctx.close().catch(() => {});
   }
@@ -559,6 +587,7 @@ async function cmdAd(libraryId: string, opts: any): Promise<CliResult> {
     const warnings: string[] = [];
 
     const outDir = resolveOutDir(opts.out, `ad-${libraryId}`);
+    resetGeneratedDirs(outDir);
     if (opts.creatives !== false) {
       log('Downloading creatives...');
       const r = await downloadAdMedia(ctx, ad, outDir);
@@ -665,6 +694,7 @@ async function cmdTeardown(brand: string, opts: any): Promise<CliResult> {
     await page.close().catch(() => {});
 
     const outDir = resolveOutDir(opts.out, slugify(advertiser.name || brand));
+    resetGeneratedDirs(outDir);
 
     if (opts.creatives !== false && res.ads.length > 0) {
       log('Downloading creatives (videos, images, thumbnails)...');
@@ -708,6 +738,7 @@ async function cmdTeardown(brand: string, opts: any): Promise<CliResult> {
       ads: res.ads,
       report: path.join(out.dir, 'report.md'),
       warnings,
+      candidates: resolved.candidates,
     });
   } finally {
     await ctx.close().catch(() => {});
@@ -737,6 +768,7 @@ async function cmdCreative(target: string, opts: any): Promise<CliResult> {
         ads: research.ads,
         report: teardown ? path.join(out.dir, 'report.md') : null,
         warnings: r.errors > 0 ? [`${r.errors} creative downloads failed`] : [],
+        candidates: research.meta.advertiserCandidates,
       });
     }
 
@@ -789,7 +821,7 @@ async function cmdCreative(target: string, opts: any): Promise<CliResult> {
 
 function addAgentOptions(cmd: Command): Command {
   return cmd
-    .option('--json', 'Print a machine-readable JSON result to stdout', false)
+    .option('--json', 'Print a machine-readable JSON result to stdout (implies --quiet)', false)
     .option('--quiet', 'Suppress progress logs on stderr', false);
 }
 
@@ -806,22 +838,159 @@ function addFilterOptions(cmd: Command): Command {
     .option('--headed', 'Show the browser window', false);
 }
 
+interface ResolveResult {
+  ok: true;
+  command: 'resolve';
+  query: string;
+  country: string;
+  candidates: {
+    pick: number;
+    pageId: string;
+    name: string;
+    category: string | null;
+    likes: number | null;
+    igUsername: string | null;
+    igFollowers: number | null;
+    verification: string | null;
+  }[];
+}
+
+async function cmdResolve(target: string, opts: any): Promise<{ result: ResolveResult; human: string }> {
+  let country = String(opts.country ?? DEFAULT_COUNTRY).trim().toUpperCase();
+  if (!country) country = DEFAULT_COUNTRY;
+  if (country !== 'ALL' && !/^[A-Z]{2}$/.test(country)) fail('--country must be a 2-letter code (e.g. ID, US) or ALL');
+  const ctx = await launchPersistent({ headed: Boolean(opts.headed) });
+  try {
+    const page = await getPage(ctx);
+    const resolved = await resolveTarget(page, target, country);
+    await page.close().catch(() => {});
+    const candidates = resolved.candidates.map((c, i) => ({
+      pick: i + 1,
+      pageId: c.pageId,
+      name: c.name,
+      category: c.category,
+      likes: c.likes,
+      igUsername: c.igUsername,
+      igFollowers: c.igFollowers,
+      verification: c.verification,
+    }));
+    const lines = [`Advertiser candidates for "${target}" (country ${country}):`];
+    for (const c of candidates) {
+      lines.push(
+        `  ${c.pick}. ${c.name} · page ${c.pageId}${c.category ? ` · ${c.category}` : ''}${
+          c.likes != null ? ` · ${c.likes.toLocaleString('en-US')} likes` : ''
+        }`
+      );
+    }
+    lines.push('Use the pick number with: adsly teardown "<brand>" --pick N  (or use --page-id <id>)');
+    return { result: { ok: true, command: 'resolve', query: target, country, candidates }, human: lines.join('\n') };
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
+function buildCliInfo(): Record<string, unknown> {
+  const commands = program.commands.map((c) => ({
+    name: c.name(),
+    usage: c.usage(),
+    description: c.description(),
+    arguments: ((c as any).registeredArguments || []).map((a: any) => ({
+      name: a.name(),
+      description: a.description ?? '',
+      required: Boolean(a.required),
+    })),
+    options: c.options.map((o) => ({
+      flags: o.flags,
+      description: o.description,
+      defaultValue: o.defaultValue ?? null,
+    })),
+  }));
+  return {
+    name: 'adsly',
+    version: VERSION,
+    schemaVersion: 1,
+    docs: 'Run `adsly guide` for the markdown agent guide.',
+    exitCodes: {
+      '0': 'success (even with 0 ads: check counts.ads and warnings)',
+      '1': 'unexpected error (ERROR)',
+      '2': 'usage error (USAGE)',
+      '3': 'login required or login must be run by a human (LOGIN_REQUIRED, LOGIN_INTERACTIVE_REQUIRED)',
+      '4': 'not found (NOT_FOUND)',
+    },
+    envVars: {
+      ADSLY_JSON: 'set to 1/true to force JSON output on every command',
+      ADSLY_QUIET: 'set to 1/true to suppress progress logs on stderr',
+      ADSLY_OUT: 'base directory for default research folders (default ./adsly)',
+      ADSLY_HOME: 'profile/config directory (default ~/.adsly)',
+    },
+    resultEnvelope: {
+      ok: true,
+      command: 'search|advertiser|teardown|ad|creative',
+      outDir: '/abs/path/to/research-folder',
+      files: ['/abs/path/to/ads.json', '/abs/path/to/ads.compact.json', '...'],
+      title: 'Search: "keyword"',
+      query: 'keyword or brand',
+      advertiser: { pageId: '123', name: 'Brand' },
+      advertiserCandidates: [{ pick: 1, pageId: '123', name: 'Brand', category: '...', likes: 0 }],
+      counts: {
+        ads: 0,
+        active: 0,
+        inactive: 0,
+        versions: 0,
+        longestRunningDays: null,
+        avgDaysRunning: null,
+        medianDaysRunning: null,
+        uniqueLandingUrls: 0,
+        landingsScraped: 0,
+        landingsFailed: 0,
+        creativeVideos: 0,
+        creativeImages: 0,
+        creativeFiles: 0,
+      },
+      report: '/abs/path/to/report.md or null',
+      totalResultsText: '~100 results or null',
+      warnings: ['...'],
+    },
+    commands,
+  };
+}
+
+const AGENT_HINT =
+  '\nAgent tip: add --json for one machine-readable JSON object on stdout (implies --quiet).\nRun `adsly guide` for the full agent guide, or `adsly info` for command metadata as JSON.';
+
 const program = new Command();
 program
   .name('adsly')
   .description('Meta Ad Library research CLI: search ads, teardown brands, download creatives, scrape landing pages')
-  .version(VERSION, '-V, --version');
+  .version(VERSION, '-V, --version')
+  .option('--json', 'Print a machine-readable JSON result to stdout (implies --quiet)', false)
+  .option('--quiet', 'Suppress progress logs on stderr', false);
 
 program
   .command('guide')
   .description('Print a compact guide for coding agents (commands, JSON output, exit codes)')
+  .addHelpText('after', '\nExamples:\n  adsly guide\n  adsly guide | less\n')
   .action(() => {
     process.stdout.write(AGENT_GUIDE);
   });
 
 program
+  .command('info')
+  .description('Print CLI metadata (commands, options, envelope, exit codes, env vars) as JSON')
+  .option('--json', 'Accepted for compatibility (output is always JSON)', false)
+  .option('--quiet', 'Accepted for compatibility', false)
+  .addHelpText('after', '\nExamples:\n  adsly info\n  adsly info | jq .commands[].name\n')
+  .action(() => {
+    process.stdout.write(JSON.stringify(buildCliInfo(), null, 2) + '\n');
+  });
+
+program
   .command('login')
   .description('Open a browser to log in to Facebook and save the session (interactive, human only)')
+  .addHelpText(
+    'after',
+    '\nLogin is interactive and needs a real terminal; when stdin is not a TTY it exits with code 3.\nAsk the human to run this command themselves.\n'
+  )
   .action(() => guard(cmdLogin, false));
 
 const searchCmd = addAgentOptions(
@@ -833,7 +1002,12 @@ const searchCmd = addAgentOptions(
       .option('--download', 'Download creative media (videos, images, thumbnails)', false)
   )
 );
-searchCmd.action((keyword: string, opts: any) => runCommand(opts, () => cmdSearch(keyword, opts)));
+searchCmd.addHelpText(
+  'after',
+  '\nExamples:\n  adsly search "skincare" --limit 5 --json\n  adsly search "kopi" --media video --platform facebook,instagram --detail\n  adsly search "protein" --country US --status inactive --start-from 2026-01-01 --json\n' +
+    AGENT_HINT
+);
+searchCmd.action((keyword: string, opts: any, cmd: Command) => runCommand(opts, cmd, () => cmdSearch(keyword, opts)));
 
 const advertiserCmd = addAgentOptions(
   addFilterOptions(
@@ -845,7 +1019,34 @@ const advertiserCmd = addAgentOptions(
       .option('--download', 'Download creative media (videos, images, thumbnails)', false)
   )
 );
-advertiserCmd.action((target: string, opts: any) => runCommand(opts, () => cmdAdvertiser(target, opts)));
+advertiserCmd.addHelpText(
+  'after',
+  '\nExamples:\n  adsly advertiser skin1004 --pick 2 --json\n  adsly advertiser 106338831229463 --detail --download --json\n' + AGENT_HINT
+);
+advertiserCmd.action((target: string, opts: any, cmd: Command) =>
+  runCommand(opts, cmd, () => cmdAdvertiser(target, opts))
+);
+
+const resolveCmd = addAgentOptions(
+  program
+    .command('resolve <target>')
+    .description('Resolve an advertiser name or URL to page candidates without writing any files')
+    .option('-c, --country <code>', 'Country context (default ID)', DEFAULT_COUNTRY)
+    .option('--headed', 'Show the browser window', false)
+);
+resolveCmd.addHelpText(
+  'after',
+  '\nExamples:\n  adsly resolve "skin1004" --json\n  adsly resolve "skin1004" --country ID\n' + AGENT_HINT
+);
+resolveCmd.action((target: string, opts: any, cmd: Command) => {
+  const { json, quiet } = agentFlags(opts, cmd);
+  if (quiet) setQuiet(true);
+  return guard(async () => {
+    const { result, human } = await cmdResolve(target, opts);
+    if (json) process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    else console.log(human);
+  }, json);
+});
 
 const adCmd = addAgentOptions(
   program
@@ -857,7 +1058,11 @@ const adCmd = addAgentOptions(
     .option('--no-landing', 'Skip scraping the landing page')
     .option('--headed', 'Show the browser window', false)
 );
-adCmd.action((libraryId: string, opts: any) => runCommand(opts, () => cmdAd(libraryId, opts)));
+adCmd.addHelpText(
+  'after',
+  '\nExamples:\n  adsly ad 2307890703105576 --json\n  adsly ad 2307890703105576 --country US --no-landing --no-creatives\n' + AGENT_HINT
+);
+adCmd.action((libraryId: string, opts: any, cmd: Command) => runCommand(opts, cmd, () => cmdAd(libraryId, opts)));
 
 const teardownCmd = addAgentOptions(
   addFilterOptions(
@@ -872,7 +1077,11 @@ const teardownCmd = addAgentOptions(
       .option('--max-landings <n>', 'Maximum unique landing URLs to scrape', '30')
   )
 );
-teardownCmd.action((brand: string, opts: any) => runCommand(opts, () => cmdTeardown(brand, opts)));
+teardownCmd.addHelpText(
+  'after',
+  '\nExamples:\n  adsly teardown "skin1004" --pick 2 --limit 10 --json\n  adsly teardown 106338831229463 --limit 5 --no-creatives --no-landing --json\n' + AGENT_HINT
+);
+teardownCmd.action((brand: string, opts: any, cmd: Command) => runCommand(opts, cmd, () => cmdTeardown(brand, opts)));
 
 const creativeCmd = addAgentOptions(
   program
@@ -882,7 +1091,11 @@ const creativeCmd = addAgentOptions(
     .option('-o, --out <dir>', 'Research folder for a Library ID (default ./adsly/ad-<libraryId>)')
     .option('--headed', 'Show the browser window', false)
 );
-creativeCmd.action((target: string, opts: any) => runCommand(opts, () => cmdCreative(target, opts)));
+creativeCmd.addHelpText(
+  'after',
+  '\nExamples:\n  adsly creative ./adsly/skin1004-indonesia --json\n  adsly creative 2307890703105576 --json\n' + AGENT_HINT
+);
+creativeCmd.action((target: string, opts: any, cmd: Command) => runCommand(opts, cmd, () => cmdCreative(target, opts)));
 
 program.showHelpAfterError();
 program.exitOverride();
@@ -895,7 +1108,10 @@ try {
     if (err.exitCode === 0) {
       process.exitCode = 0;
     } else {
-      if (process.argv.includes('--json')) {
+      const jsonMode =
+        process.argv.includes('--json') ||
+        ['1', 'true', 'yes'].includes(String(process.env.ADSLY_JSON ?? '').toLowerCase());
+      if (jsonMode) {
         process.stdout.write(
           JSON.stringify({ ok: false, error: { code: 'USAGE', message: err.message, exitCode: 2 } }, null, 2) + '\n'
         );

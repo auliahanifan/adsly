@@ -22,12 +22,15 @@ adsly search "kopi" --limit 2 --json --quiet
 
 Every data command (`search`, `advertiser`, `teardown`, `ad`, `creative`) must:
 
-- Accept `--json` and `--quiet`. With `--json`, stdout is exactly one JSON object (success envelope or error envelope), never mixed with progress text. Progress goes to stderr via `log()` from `src/util.ts`.
-- Return the `CliResult` envelope defined in `src/cli.ts`: `ok`, `command`, absolute `outDir`, absolute `files`, `title`, `query`, `advertiser`, `counts`, `report`, `totalResultsText`, `warnings`.
-- Use `CliError` from `src/errors.ts` with stable exit codes: `0` ok, `1` ERROR, `2` USAGE, `3` LOGIN_REQUIRED / LOGIN_INTERACTIVE_REQUIRED, `4` NOT_FOUND.
+- Accept `--json` and `--quiet` anywhere (global program options plus subcommand options, and `ADSLY_JSON` / `ADSLY_QUIET` env vars). `--json` implies `--quiet`. With `--json`, stdout is exactly one JSON object (success envelope or error envelope), never mixed with progress text. Progress goes to stderr via `log()` from `src/util.ts`.
+- Return the `CliResult` envelope defined in `src/cli.ts`: `ok`, `command`, absolute `outDir`, absolute `files`, `title`, `query`, `advertiser`, `advertiserCandidates`, `counts`, `report`, `totalResultsText`, `warnings`. Keep `resolve` (advertiser candidates only) and `info` (CLI metadata JSON) working.
+- Use `CliError` from `src/errors.ts` with stable exit codes: `0` ok (including 0 ads found), `1` ERROR, `2` USAGE, `3` LOGIN_REQUIRED / LOGIN_INTERACTIVE_REQUIRED, `4` NOT_FOUND.
 - Never prompt interactively. `login` is the only interactive command and must refuse non-TTY stdin with exit code 3.
-- Persist full data to `outDir/ads.json`; stdout only carries paths/counts, not ad payloads.
-- Keep `src/guide.ts` (printed by `adsly guide`) and README's Agent usage section in sync when flags, envelope fields, or exit codes change.
+- Persist full data to `outDir/ads.json` and raw-free data to `outDir/ads.compact.json`; stdout only carries paths/counts, not ad payloads.
+- Fresh collection commands (search/advertiser/teardown/ad) call `resetGeneratedDirs(outDir)` before downloading so reruns into the same folder cannot leave stale `creative/` or `landing/` files. It must only touch folders that already contain `ads.json`.
+- `launchPersistent` takes a PID lock file (`<profile>.lock`) and falls back to a temporary logged-out profile when the main profile is busy, so parallel agent calls work. Release the lock and clean the temp dir on context close; surface `usedEphemeralProfile()` as a warning in the CLI result.
+- Add examples + an agent tip to every command's `--help` via `addHelpText`.
+- Keep `src/guide.ts` (printed by `adsly guide`), `buildCliInfo()` (printed by `adsly info`), and README's Agent usage section in sync when flags, envelope fields, or exit codes change.
 
 ## Scraping invariants
 

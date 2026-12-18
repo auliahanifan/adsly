@@ -68,7 +68,8 @@ Each command creates a folder under `./adsly/<slug>/` (or `--out <dir>`) contain
 
 `adsly` is designed to be driven by coding agents. Run `adsly guide` for a compact machine-oriented guide.
 
-- Pass `--json --quiet` to every command (`search`, `advertiser`, `teardown`, `ad`, `creative`). stdout becomes a single JSON object with absolute paths and counts; progress logs on stderr are suppressed.
+- Pass `--json` to any data command (`search`, `advertiser`, `resolve`, `teardown`, `ad`, `creative`). It implies `--quiet`: stdout becomes a single JSON object with absolute paths and counts, and progress logs on stderr are suppressed. The flag can go before or after the subcommand, or set `ADSLY_JSON=1`. `ADSLY_QUIET=1`, `ADSLY_OUT=<base dir>`, and `ADSLY_HOME=<dir>` are also supported.
+- `adsly guide` prints a compact guide for coding agents. `adsly info` prints command, option, envelope, and exit-code metadata as JSON.
 - On success, the JSON envelope is:
 
 ```json
@@ -80,6 +81,7 @@ Each command creates a folder under `./adsly/<slug>/` (or `--out <dir>`) contain
   "title": "Teardown: Brand",
   "query": "brand",
   "advertiser": { "pageId": "123", "name": "Brand" },
+  "advertiserCandidates": [{ "pick": 1, "pageId": "123", "name": "Brand", "category": "...", "likes": 54884 }],
   "counts": {
     "ads": 30, "active": 30, "inactive": 0, "versions": 32,
     "longestRunningDays": 356, "avgDaysRunning": 120, "medianDaysRunning": 90,
@@ -95,6 +97,9 @@ Each command creates a folder under `./adsly/<slug>/` (or `--out <dir>`) contain
 - On failure, stdout is still JSON when `--json` is passed: `{"ok":false,"error":{"code":"USAGE","message":"...","exitCode":2}}`.
 - Exit codes: `0` success, `1` unexpected error (`ERROR`), `2` usage error (`USAGE`), `3` login required or login needs a human (`LOGIN_REQUIRED` / `LOGIN_INTERACTIVE_REQUIRED`), `4` not found (`NOT_FOUND`).
 - `ads.json` meta includes `tool`, `toolVersion`, and `schemaVersion` (`1`).
+- A run with 0 ads still exits `0`. Check `counts.ads === 0`, `warnings`, and `advertiserCandidates` before treating it as done.
+- Reruns into the same output folder overwrite results and reset generated `creative/` and `landing/` folders so stale files do not linger. For `--out` folders that do not already contain `ads.json`, subfolders are left untouched.
+- Parallel invocations are safe. If the logged-in profile is busy, the run falls back to a temporary logged-out profile and adds a warning to the JSON result.
 - Typical agent pattern:
 
 ```bash
@@ -134,6 +139,15 @@ Options:
 | `--headed` | Show the browser window |
 | `--json` | Print a machine-readable JSON result to stdout |
 | `--quiet` | Suppress progress logs on stderr |
+
+### `adsly resolve <target>`
+
+Resolve an advertiser name or Ad Library URL to candidate pages without writing any files. Useful before a teardown when the brand name is ambiguous. The `pick` numbers match `--pick N`.
+
+```bash
+adsly resolve "skin1004" --json
+adsly resolve "skin1004" --country ID
+```
 
 ### `adsly advertiser <target>`
 
@@ -195,6 +209,7 @@ Each research run creates a folder like `./adsly/<slug>/` and keeps run data bes
 For `search` / `advertiser`:
 
 - `ads.json` — complete structured data (meta, filters, summary, ads with raw snapshot + details + landing results)
+- `ads.compact.json` — same shape but normalized ads without the raw Facebook snapshot, details raw payload, or landing `links`/`forms` (smaller, ideal for agents to read)
 - `ads.md` — readable ad-by-ad swipe file, sorted by longest running
 - `ads.csv` — one row per ad (good for spreadsheets)
 
@@ -207,7 +222,7 @@ For `teardown`:
 
 For `ad`:
 
-- `ads.json`, `ads.md`, `ads.csv` for the single ad, plus `creative/<libraryId>/` and `landing/`
+- `ads.json`, `ads.compact.json`, `ads.md`, `ads.csv` for the single ad, plus `creative/<libraryId>/` and `landing/`
 
 A typical recorded ad includes: library ID, advertiser (page ID, name, URL, categories, likes), active status, start/end dates, days running, platforms, display format, media type, body copy, title, caption, CTA text/type, link URL/domain/description, images, videos (HD/SD/preview), card items, version count, spend/currency, impressions text, transparency fields (EU reach, BR reach, payer/beneficiary, targeted countries), landing page data (title, meta, headings, visible text, CTAs, links, contact/checkout/social links, forms, tracking pixels, prices, product offers from JSON-LD, screenshot path), creative file list, and the raw Facebook snapshot.
 
