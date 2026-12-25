@@ -62,6 +62,20 @@ export interface CollectResult {
   finalUrl: string;
 }
 
+// Logged-in sessions render Ad Library in the account's language.
+const EMPTY_RESULT_TEXT = /No ads match your search criteria|Tidak ada iklan yang sesuai dengan kriteria pencarian/i;
+
+// A logged-out Ad Library always shows "Log in" in its header, so page wording
+// says nothing. A real wall redirects to /login or shows a password field.
+async function isLoginWall(page: Page): Promise<boolean> {
+  if (/^\/(login|checkpoint)(\.php)?(\/|$)/.test(new URL(page.url()).pathname)) return true;
+  const passwordFields = await page
+    .locator('input[type="password"]')
+    .count()
+    .catch(() => 0);
+  return passwordFields > 0;
+}
+
 export async function collectSearch(
   page: Page,
   url: string,
@@ -73,6 +87,7 @@ export async function collectSearch(
   const gqlMap = new Map<string, AdRecord>();
   let ssrCount: number | null = null;
   let noMore = false;
+  let emptyConfirmed = false;
 
   const orderedAds = (): AdRecord[] => {
     const out = [...ssrMap.values()];
@@ -100,11 +115,12 @@ export async function collectSearch(
 
   // Page 1 is embedded in streamed SSR JSON blobs and never goes through the
   // pagination GraphQL query, so read it straight from the JSON scripts.
-  const readSsr = async (): Promise<{ ads: any[]; count: number | null }> =>
+  const readSsr = async (): Promise<{ ads: any[]; count: number | null; empty: boolean }> =>
     page
       .evaluate(() => {
         const out: any[] = [];
         let count: number | null = null;
+        let empty = false;
         const visited = new Set<unknown>();
         const walk = (o: any): void => {
           if (!o || typeof o !== 'object' || visited.has(o)) return;
@@ -112,6 +128,8 @@ export async function collectSearch(
           const conn = o.search_results_connection;
           if (conn && Array.isArray(conn.edges)) {
             if (typeof conn.count === 'number') count = conn.count;
+            // `count` can be non-zero on an empty result, so go by the edges.
+            if (conn.edges.length === 0 && conn.page_info?.has_next_page === false) empty = true;
             for (const edge of conn.edges) {
               for (const ad of edge?.node?.collated_results || []) out.push(ad);
             }
@@ -126,9 +144,9 @@ export async function collectSearch(
             // ignore non-JSON or partially streamed blobs
           }
         }
-        return { ads: out, count };
+        return { ads: out, count, empty };
       })
-      .catch(() => ({ ads: [] as any[], count: null as number | null }));
+      .catch(() => ({ ads: [] as any[], count: null as number | null, empty: false }));
 
   page.on('response', onResponse);
   try {
@@ -147,6 +165,11 @@ export async function collectSearch(
         opts.onProgress?.(orderedAds().length);
         break;
       }
+      if (ssr.empty) {
+        emptyConfirmed = true;
+        noMore = true;
+        break;
+      }
       await page.waitForTimeout(350);
       // Some variants only hydrate after a scroll event; nudge if still idle.
       if (Date.now() - waitStart > 1500 + nudges * 700 && nudges < 25) {
@@ -155,12 +178,16 @@ export async function collectSearch(
         await page.mouse.wheel(0, 500).catch(() => {});
       }
     }
-    if (orderedAds().length === 0) {
-      const body = await page.evaluate(() => document.body.innerText.slice(0, 500)).catch(() => '');
-      if (/log in|masuk/i.test(body) && !/results/i.test(body)) {
+    if (orderedAds().length === 0 && !emptyConfirmed) {
+      const body = await page.evaluate(() => document.body.innerText).catch(() => '');
+      if (EMPTY_RESULT_TEXT.test(body)) {
+        emptyConfirmed = true;
+        noMore = true;
+      } else if (await isLoginWall(page)) {
         throw loginRequiredError('Ad Library is asking for a login. Ask the human to run `adsly login`, then try again.');
+      } else {
+        log('  No results captured yet, trying to scroll...');
       }
-      log('  No results captured yet, trying to scroll...');
     }
 
     let stagnant = 0;
@@ -195,6 +222,11 @@ export async function collectSearch(
     .catch(() => ({ total: null, notices: [] as string[] }));
 
   const ads = orderedAds().slice(0, opts.limit > 0 ? opts.limit : undefined);
+  if (ads.length === 0 && !emptyConfirmed) {
+    info.notices.push(
+      'No ads were captured, but Ad Library did not confirm an empty result (the page may not have loaded). Retry before treating this as no ads.'
+    );
+  }
   const totalResultsText = info.total ?? (ssrCount != null ? `~${ssrCount.toLocaleString('en-US')} results` : null);
   return {
     ads,

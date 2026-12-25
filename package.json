@@ -9,6 +9,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsc -p tsconfig.json --watch",
+    "test": "pnpm build && node --test test/*.test.mjs",
     "postbuild": "chmod +x dist/cli.js",
     "link": "mkdir -p \"$HOME/.local/bin\" && ln -sf \"$PWD/dist/cli.js\" \"$HOME/.local/bin/adsly\""
   },

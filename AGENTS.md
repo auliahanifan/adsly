@@ -11,6 +11,7 @@ Guidance for coding agents working on this repository.
 ```bash
 cd ~/Dev/adsly
 pnpm build                       # tsc -> dist; symlink picks changes up automatically
+pnpm test                        # build + fixture-page tests in Chromium (test/)
 adsly --version
 adsly guide                      # compact agent guide (keep in sync with CLI)
 adsly search "kopi" --limit 2 --json --quiet
